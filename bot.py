@@ -1,14 +1,18 @@
 # ============================================================
-#  JustTrade — bot.py  (разделы + защита + новости)
+#  JustTrade — bot.py  (финальная версия)
 #  ЧАСТЬ 1/5. Склейте части 1 → 2 → 3 → 4 → 5 в один файл bot.py
 # ============================================================
 import os
 import re
+import io
+import json
 import time
+import hmac
 import shutil
 import hashlib
 import asyncio
 import sqlite3
+import ipaddress
 import traceback
 import html as _htmlmod
 import xml.etree.ElementTree as ET
@@ -59,7 +63,6 @@ DONATEPAY_PAGE_URL = _env("DONATEPAY_PAGE_URL", "https://new.donatepay.ru/@14098
 FLEA_CHAT = _env("FLEA_CHAT", "@baraholkamskkupiproday")
 BACKUP_DIR = _env("BACKUP_DIR", "backups")
 
-# ---------- обязательные секреты (fail-fast) ----------
 WEBHOOK_SECRET = _env("WEBHOOK_SECRET")
 ADMIN_PIN = _env("ADMIN_PIN")
 BACKUP_PASSWORD = _env("BACKUP_PASSWORD")
@@ -133,6 +136,7 @@ STARS_PRICE = 25
 MAX_PHOTOS = 10
 MAX_CAPTION = 1024
 MAX_PENDING = 3
+MAX_PER_DAY = 5
 LIMIT_MODEL, LIMIT_SIZE, LIMIT_DESCRIPTION = 200, 30, 700
 LIMIT_CITY, LIMIT_KEYWORD, MAX_SUBSCRIPTIONS = 100, 50, 20
 RESTORE_MAX_FILES, RESTORE_MAX_MB = 10, 20
@@ -140,11 +144,18 @@ SUDO_TTL = 300
 
 MENU_MAIN, MENU_PROFILE, MENU_LOTS = "🏡 Главное меню", "🥷🏻 Профиль", "📚 Мои лоты"
 MENU_BUTTONS = {MENU_MAIN, MENU_PROFILE, MENU_LOTS}
-AD_TYPE_NAMES = {"sell": "💵 Продажа", "buy": "🕵🏻 Покупка", "exchange": "🔁 Обмен"}
 
-# ---------- НОВОСТИ ----------
+AD_TYPE_NAMES = {"sell": "💵 Продажа", "buy": "🕵🏻 Покупка", "exchange": "🔁 Обмен"}
+AD_TYPE_LABELS = {"sell": "💵 Продам", "buy": "🕵🏻 Куплю", "exchange": "🔁 Обменяю"}
+
+
+def ad_type_label(value) -> str:
+    return AD_TYPE_LABELS.get(str(value or "").strip().lower(), "💵 Продам")
+
+
+# ---------- новости ----------
 NEWS_CHANNEL = _env("NEWS_CHANNEL", "@JustNovelty")
-NEWS_INTERVAL = int(_env("NEWS_INTERVAL", "3600"))
+NEWS_INTERVAL = int(_env("NEWS_INTERVAL", "3600") or "3600")
 NEWS_PER_TOPIC = 1
 NEWS_MAX_PENDING = 12
 NEWS_SUMMARY_MAX = 300
@@ -152,7 +163,10 @@ NEWS_TITLE_MAX = 200
 NEWS_IMG_MAX = 4 * 1024 * 1024
 NEWS_HTTP_TIMEOUT = 20
 NEWS_COMMON_TAG = "#Новости"
-NEWS_UA = "Mozilla/5.0 (compatible; JustTradeNews/1.0; +https://t.me/JustNovelty)"
+NEWS_BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+NEWS_IMG_SKIP = ("logo", "icon", "favicon", "sprite", "avatar", "pixel", "spacer",
+                 "placeholder", "gravatar", "emoji", "smile", "1x1", "blank")
 
 NEWS_TOPICS = {
     "tech": {
@@ -166,17 +180,28 @@ NEWS_TOPICS = {
     },
     "fashion": {
         "name": "Одежда", "tag": "#Одежда", "icon": "👕",
-        "feeds": [],
+        "feeds": [
+            "https://www.theblueprint.ru/feed",
+            "https://spletnik.ru/rss",
+            "https://www.fashionnetwork.com/rss/ru",
+        ],
         "queries": ["мода одежда коллекция бренд", "неделя моды показ дизайнеры"],
     },
     "art": {
         "name": "Искусство", "tag": "#Искусство", "icon": "🎨",
-        "feeds": [],
+        "feeds": [
+            "https://artguide.com/rss",
+            "https://www.theartnewspaper.ru/rss",
+        ],
         "queries": ["искусство выставка музей картина", "аукцион живопись галерея"],
     },
     "world": {
         "name": "Мир", "tag": "#Мир", "icon": "🌍",
-        "feeds": [],
+        "feeds": [
+            "https://naked-science.ru/feed",
+            "https://nplus1.ru/rss",
+            "https://techinsider.ru/rss/",
+        ],
         "queries": ["научное открытие исследование", "космос миссия телескоп",
                     "археология находка раскопки", "медицина прорыв лечение",
                     "природа животные климат", "спорт рекорд чемпионат"],
@@ -189,6 +214,28 @@ NEWS_BLOCK_WORDS = (
     "премьер", "election", "president", "parliament", "sanctions", "military",
     "missile", "troops", "nato", "coup",
 )
+TOPIC_IMAGE_KEYWORDS = {
+    "tech": ["гаджет", "смартфон", "ноутбук"],
+    "fashion": ["мода", "одежда", "fashion"],
+    "art": ["искусство", "картина", "музей"],
+    "world": ["наука", "космос", "природа"],
+}
+
+# ---------- усиленная защита ----------
+PIN_FAILS: Dict[int, list] = {}
+PIN_MAX_FAILS = 3
+PIN_LOCK_SECONDS = 900
+
+TELEGRAM_NETS = (ipaddress.ip_network("149.154.160.0/20"),
+                 ipaddress.ip_network("91.108.4.0/22"))
+WEBHOOK_CHECK_IP = _env("WEBHOOK_CHECK_IP", "0") == "1"
+WEBHOOK_BAD_LIMIT = 30
+WEBHOOK_BAN_SECONDS = 600
+_webhook_bad: Dict[str, list] = {}
+
+SUSPICIOUS: Dict[str, list] = {}
+SUSPICIOUS_LIMIT = 5
+SUSPICIOUS_WINDOW = 600
 
 bot = Bot(token=TOKEN, default=DefaultBotProperties(link_preview_is_disabled=True))
 dp = Dispatcher(storage=MemoryStorage())
@@ -216,7 +263,7 @@ class NewsEdit(StatesGroup):
     waiting_photo = State()
 
 
-# ================== ЗАЩИТА: БАЗА ==================
+# ================== ЗАЩИТА ==================
 def scrub(text) -> str:
     s = str(text)
     for secret in (TOKEN, WEBHOOK_SECRET, ADMIN_PIN, BACKUP_PASSWORD):
@@ -259,6 +306,27 @@ async def require_sudo(message: types.Message) -> bool:
     await message.answer("🔒 Нужен <code>/sudo PIN</code> — команда меняет данные, "
                          "рассылает сообщения или выгружает базу.", parse_mode="HTML")
     return False
+
+
+async def flag_suspicious(kind: str):
+    now = time.time()
+    cnt, ts = SUSPICIOUS.get(kind, [0, now])
+    if now - ts > SUSPICIOUS_WINDOW:
+        cnt, ts = 0, now
+    cnt += 1
+    SUSPICIOUS[kind] = [cnt, ts]
+    if cnt == SUSPICIOUS_LIMIT:
+        PANIC["on"] = True
+        PANIC["since"] = datetime.now().isoformat()
+        await audit(f"🚨 Авто-PANIC: {cnt} событий «{kind}»")
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                f"🚨 <b>Бот автоматически закрыт</b>\n\n{cnt} подозрительных событий «{kind}» "
+                f"за {SUSPICIOUS_WINDOW // 60} минут.\n\nОткрыть: /sudo PIN → /panic off",
+                parse_mode="HTML")
+        except Exception:
+            pass
 
 
 # ================== ШИФРОВАНИЕ БЭКАПОВ ==================
@@ -423,10 +491,8 @@ class TextAnswer(BaseFilter):
             return False
         return text not in MENU_BUTTONS
 
-# ============================================================
-#  ЧАСТЬ 2/5
-# ============================================================
 
+# ================== ТЕКСТ ПОСТА ==================
 def build_post_text(ad, status="АКТУАЛЬНО", author_tag=None, author_id=None,
                     verified=False, max_len=MAX_CAPTION) -> str:
     section = get_section(ad)
@@ -439,20 +505,24 @@ def build_post_text(ad, status="АКТУАЛЬНО", author_tag=None, author_id=
     size_val = row_get(ad, "memory")
     subcat = row_get(ad, "subcategory")
     uid = row_get(ad, "user_id", author_id)
+    kind = ad_type_label(row_get(ad, "ad_type"))
 
     tag = author_tag or (f'<a href="tg://user?id={author_id}">Продавец</a>'
                          if author_id else escape_html(str(uid)))
     suffix = (" ✅" if status == "ПРОДАНО" else " ✅ Проверенный продавец") if verified else ""
 
     if status == "ПРОДАНО":
-        return (f"❌ПРОДАНО❌\n📦 {escape_html(model)}\n💸 {escape_html(price)}\n"
+        return (f"❌ПРОДАНО❌\n{kind}\n"
+                f"📦 {escape_html(model)}\n💸 {escape_html(price)}\n"
                 f"🇷🇺 {escape_html(city)}\n\n🥷🏻 {tag}{suffix}")
 
     header = "✅АКТУАЛЬНО✅"
     if bool(row_get(ad, "is_promoted", 0)):
         header = "🔥 ТОП\n" + header
     tags_line = " ".join(t for t in (hashtag(section), hashtag(category), hashtag(subcat)) if t)
-    head = f"{header}\n{tags_line}\n{hashtag(city)}\n\n📦 {model}\n\n"
+    head = (f"{header}\n{tags_line}\n{hashtag(city)}\n\n"
+            f"{kind}\n\n"
+            f"📦 {model}\n\n")
     if size_val and size_val != "—":
         head += f"{size_label(section)}: {size_val}\n\n"
     tail = f"\n\n🇷🇺{city}\n💸{price}\n🚛{delivery}\n\n🥷🏻"
@@ -661,8 +731,10 @@ async def save_listing(user_id, data, status="PENDING_MODERATION", is_trial=Fals
         await db.commit()
         return cur.lastrowid
 
+# ============================================================
+#  ЧАСТЬ 2/5
+# ============================================================
 
-# ================== КЛАВИАТУРЫ ==================
 def bottom_menu():
     return ReplyKeyboardMarkup(keyboard=[
         [KeyboardButton(text=MENU_MAIN), KeyboardButton(text=MENU_PROFILE)],
@@ -863,6 +935,29 @@ class PrivateOnlyMiddleware(BaseMiddleware):
         return await handler(event, data)
 
 
+CALLBACK_ALLOWED_PREFIXES = (
+    "publish", "pub_free", "pub_paid", "free_continue", "main_menu", "my_ads", "profile",
+    "help", "subs_menu", "sub_add", "sub_list", "sub_del_", "adtype_", "sec_", "cat_",
+    "subcat_", "size_", "del_", "back_to_", "photos_done", "reset_ad", "send_moderation",
+    "approve_", "reject_", "lot_", "remove_", "renew_", "promote_", "pay_", "donatepay_done",
+    "verify_", "dp_", "forget_", "restore_", "news_", "nph_", "nphdel_",
+)
+
+
+class CallbackGuardMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        if isinstance(event, types.CallbackQuery):
+            payload = event.data or ""
+            if not payload or len(payload) > 64 or not payload.startswith(CALLBACK_ALLOWED_PREFIXES):
+                log("callback отброшен:", payload[:40])
+                try:
+                    await event.answer()
+                except Exception:
+                    pass
+                return None
+        return await handler(event, data)
+
+
 class PanicMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data):
         if PANIC["on"]:
@@ -956,10 +1051,8 @@ class AdminErrorMiddleware(BaseMiddleware):
             log("handler error:", e)
             raise
 
-# ============================================================
-#  ЧАСТЬ 3/5
-# ============================================================
 
+# ================== КОМАНДЫ ЗАЩИТЫ ==================
 @dp.message(Command("sudo"))
 async def cmd_sudo(message: types.Message):
     if message.from_user.id != ADMIN_ID:
@@ -972,10 +1065,30 @@ async def cmd_sudo(message: types.Message):
     if not ADMIN_PIN:
         await message.answer("🔒 ADMIN_PIN не задан в переменных Render.")
         return
-    if len(parts) < 2 or parts[1].strip() != ADMIN_PIN:
-        await audit(f"🚫 Неверный PIN от <code>{message.from_user.id}</code>")
-        await message.answer("❌ Неверный PIN.")
+    now = time.time()
+    fails, last = PIN_FAILS.get(ADMIN_ID, [0, 0.0])
+    if fails >= PIN_MAX_FAILS and now - last < PIN_LOCK_SECONDS:
+        left = int(PIN_LOCK_SECONDS - (now - last)) // 60 + 1
+        await message.answer(f"⛔ Слишком много неверных попыток. Повторите через {left} мин.")
         return
+    if len(parts) < 2 or not hmac.compare_digest(parts[1].strip(), ADMIN_PIN):
+        fails = fails + 1 if now - last < PIN_LOCK_SECONDS else 1
+        PIN_FAILS[ADMIN_ID] = [fails, now]
+        await audit(f"🚫 Неверный PIN ({fails}/{PIN_MAX_FAILS}) от <code>{message.from_user.id}</code>")
+        if fails >= PIN_MAX_FAILS:
+            try:
+                await bot.send_message(
+                    ADMIN_ID,
+                    "⛔ <b>3 неверных PIN подряд.</b>\n\nЕсли это не вы — аккаунт может быть "
+                    "скомпрометирован.\nРекомендую: /panic on, сменить ADMIN_PIN в Render, "
+                    "завершить чужие сеансы Telegram.", parse_mode="HTML")
+            except Exception:
+                pass
+            await message.answer(f"⛔ PIN заблокирован на {PIN_LOCK_SECONDS // 60} минут.")
+        else:
+            await message.answer(f"❌ Неверный PIN. Осталось попыток: {PIN_MAX_FAILS - fails}")
+        return
+    PIN_FAILS.pop(ADMIN_ID, None)
     _sudo_until[ADMIN_ID] = time.time() + SUDO_TTL
     await audit("🔓 Владелец включил режим подтверждения на 5 минут")
     await message.answer(f"🔓 Подтверждение активно {SUDO_TTL // 60} минут. Повторите команду.")
@@ -1002,20 +1115,27 @@ async def cmd_panic(message: types.Message):
 async def cmd_security(message: types.Message):
     if message.from_user.id != ADMIN_ID:
         return
+    fails, _ = PIN_FAILS.get(ADMIN_ID, [0, 0])
     await message.answer(
         "🔐 <b>Состояние защиты</b>\n\n"
         f"Вебхук-секрет: ✅ задан ({len(WEBHOOK_SECRET)} симв.)\n"
-        f"ADMIN_PIN: {'✅ задан' if ADMIN_PIN else '❌ НЕ задан'}\n"
+        f"Щит вебхука: ✅ включён (бан IP после {WEBHOOK_BAD_LIMIT} ошибок)\n"
+        f"Проверка IP Telegram: {'✅ вкл' if WEBHOOK_CHECK_IP else '⬜ выкл'}\n"
+        f"ADMIN_PIN: {'✅ задан' if ADMIN_PIN else '❌ НЕ задан'} "
+        f"(неверных попыток: {fails}/{PIN_MAX_FAILS})\n"
         f"Режим /sudo: {'🔓 активен' if is_sudo(ADMIN_ID) else '🔒 закрыт'}\n"
         f"Panic mode: {'🔴 ВКЛ' if PANIC['on'] else '🟢 выкл'}\n"
+        f"Фильтр callback: ✅ включён\n"
         f"Аудит-канал: {'✅ ' + str(AUDIT_CHAT_ID) if AUDIT_CHAT_ID else '❌ не задан'}\n"
         f"Шифрование бэкапов: {'✅ включено' if (BACKUP_PASSWORD and CRYPTO_OK) else '❌ выключено'}\n"
         "Проверка платежей у Telegram: ✅ включена\n"
+        f"Авто-закрытие: {SUSPICIOUS_LIMIT} событий за {SUSPICIOUS_WINDOW // 60} мин\n"
         "Лимит сообщений: ✅ 0.7/сек, всплеск 6\n"
-        f"Лимит на модерации: {MAX_PENDING} объявления на пользователя",
+        f"Лимит объявлений: {MAX_PENDING} на модерации, {MAX_PER_DAY} в сутки",
         parse_mode="HTML")
 
 
+# ================== КОМАНДЫ ПОЛЬЗОВАТЕЛЯ ==================
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
     await state.clear()
@@ -1189,6 +1309,9 @@ async def cb_my_ads(callback: types.CallbackQuery):
     await _send_my_ads(callback.message, callback.from_user.id)
     await callback.answer()
 
+# ============================================================
+#  ЧАСТЬ 3/5
+# ============================================================
 
 @dp.callback_query(F.data == "publish")
 async def cb_publish(callback: types.CallbackQuery):
@@ -1596,14 +1719,13 @@ async def pre_checkout(query: PreCheckoutQuery):
         or re.fullmatch(rf"renew_\d+_{uid}", pl)
         or re.fullmatch(rf"promote_\d+_{uid}", pl)))
     if not valid:
+        await flag_suspicious("pre_checkout")
         await audit(f"🚫 pre_checkout отклонён: user <code>{uid}</code>, "
                     f"payload <code>{escape_html(pl)}</code>, amount {query.total_amount}")
     await query.answer(ok=bool(valid), error_message="Платёж отклонён. Начните заново: /menu")
 
-# ============================================================
-#  ЧАСТЬ 4/5
-# ============================================================
 
+# ================== АНКЕТА ==================
 @dp.callback_query(F.data.startswith("adtype_"))
 async def cb_adtype(callback: types.CallbackQuery, state: FSMContext):
     await state.update_data(ad_type=callback.data.split("_")[1], section=None,
@@ -1722,9 +1844,10 @@ async def back_to_size(callback: types.CallbackQuery, state: FSMContext):
     if not await _need_form(callback, data):
         return
     section = get_section(data)
+    no_size = data.get("memory") == "—"
     await state.update_data(description=None, memory=None)
     if section == "Электроника":
-        if data.get("memory") == "—":
+        if no_size:
             await back_to_model(callback, state)
             return
         await state.set_state(AdForm.entering_memory)
@@ -1964,7 +2087,9 @@ async def photos_done(callback: types.CallbackQuery, state: FSMContext):
                                 hashtag(data.get("subcategory"))) if t)
     text = ("🔍Предпросмотр\n\nПроверь текст и вложения на наличие ошибок. "
             "Если всё нормально — отправь на модерацию.\n\n"
-            f"✅АКТУАЛЬНО✅\n{tags}\n{hashtag(data.get('city'))}\n\n📦 {data['model']}\n\n")
+            f"✅АКТУАЛЬНО✅\n{tags}\n{hashtag(data.get('city'))}\n\n"
+            f"{ad_type_label(data.get('ad_type'))}\n\n"
+            f"📦 {data['model']}\n\n")
     if data.get("memory") and data["memory"] != "—":
         text += f"{size_label(section)}: {data['memory']}\n\n"
     text += (f"{data['description']}\n\n🇷🇺{data['city']}\n💸{data['price']}\n"
@@ -2011,6 +2136,13 @@ async def send_moderation(callback: types.CallbackQuery, state: FSMContext):
                 await callback.answer(f"У вас уже {MAX_PENDING} объявления на модерации. "
                                       "Дождитесь решения.", show_alert=True)
                 return
+        since = (datetime.now() - timedelta(days=1)).isoformat()
+        async with db.execute("SELECT COUNT(*) FROM listings WHERE user_id=? AND created_at>=?",
+                              (callback.from_user.id, since)) as cur:
+            if (await cur.fetchone())[0] >= MAX_PER_DAY:
+                await callback.answer(f"Лимит {MAX_PER_DAY} объявления в сутки. Попробуйте завтра.",
+                                      show_alert=True)
+                return
     section = get_section(data)
     is_trial = bool(data.get("is_trial", True))
     try:
@@ -2033,7 +2165,7 @@ async def send_moderation(callback: types.CallbackQuery, state: FSMContext):
         f"Тариф: {'бесплатно 24ч' if is_trial else 'оплачено 7 дней'}\n"
         f"Раздел: {section} → {data.get('category')}"
         + (f" → {data['subcategory']}" if data.get("subcategory") else "") + "\n"
-        f"Тип: {AD_TYPE_NAMES.get(data.get('ad_type'), data.get('ad_type'))}\n"
+        f"Тип: {ad_type_label(data.get('ad_type'))}\n"
         f"Название: {data.get('model')}\n")
     if data.get("memory") and data["memory"] != "—":
         admin_text += f"{size_label(section)}: {data['memory']}\n"
@@ -2233,7 +2365,8 @@ async def cb_lot_details(callback: types.CallbackQuery):
     ch, mid = row_get(ad, "channel"), row_get(ad, "message_id")
     status = row_get(ad, "status", "—")
     text = (f"{row_get(ad,'model','—')}\n{row_get(ad,'price','—')} руб.\n"
-            f"{row_get(ad,'city','—')}\nРаздел: {get_section(ad)}\nСтатус: {status}\n"
+            f"{row_get(ad,'city','—')}\nРаздел: {get_section(ad)}\n"
+            f"Тип: {ad_type_label(row_get(ad,'ad_type'))}\nСтатус: {status}\n"
             f"В канале с {(row_get(ad,'created_at','') or '')[:10] or '—'}")
     kb = []
     if ch and mid:
@@ -2470,13 +2603,12 @@ async def cb_help_privacy(callback: types.CallbackQuery):
         "Бот хранит: ваш Telegram ID, имя/юзернейм, тексты объявлений, размеры, цену, город "
         "и идентификаторы платежей Stars.\n\n"
         "Бот <b>не хранит</b> данные карт и не имеет доступа к вашему аккаунту.\n\n"
-        "В каналах публикуются только текст объявления, фото и ссылка на ваш профиль.\n\n"
         "Удалить всё: Профиль → «🗑 Удалить мои данные». Посты в каналах будут удалены тоже.",
         _help_back_kb())
     await callback.answer()
 
 # ============================================================
-#  ЧАСТЬ 5/5. FALLBACK — в самом конце.
+#  ЧАСТЬ 4/5
 # ============================================================
 
 @dp.message(Command("stats"))
@@ -2650,6 +2782,19 @@ async def cmd_broadcast(message: types.Message):
         await message.answer(f"✅ {sent}\n❌ {failed}")
 
 
+def _cleanup_backups(keep: int = 12):
+    try:
+        files = sorted((os.path.join(BACKUP_DIR, f) for f in os.listdir(BACKUP_DIR)),
+                       key=os.path.getmtime, reverse=True)
+        for p in files[keep:]:
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 async def send_backup(target_chat: int, caption: str):
     snap = await make_snapshot()
     enc = None
@@ -2674,6 +2819,7 @@ async def send_backup(target_chat: int, caption: str):
                     os.remove(p)
                 except Exception:
                     pass
+        _cleanup_backups()
 
 
 @dp.message(Command("backup"))
@@ -2702,7 +2848,7 @@ async def cmd_fix_tags(message: types.Message):
     if not ads:
         await message.answer("Активных объявлений нет.")
         return
-    status = await message.answer(f"♻️ Обновляю хештеги: 0/{len(ads)}")
+    status = await message.answer(f"♻️ Обновляю посты: 0/{len(ads)}")
     ok = fail = 0
     for i, ad in enumerate(ads, 1):
         try:
@@ -2717,11 +2863,12 @@ async def cmd_fix_tags(message: types.Message):
         await asyncio.sleep(0.3)
         if i % 10 == 0:
             try:
-                await status.edit_text(f"♻️ Обновляю хештеги: {i}/{len(ads)}")
+                await status.edit_text(f"♻️ Обновляю посты: {i}/{len(ads)}")
             except Exception:
                 pass
     await audit(f"♻️ fix_tags: обновлено {ok}, ошибок {fail}")
-    await message.answer(f"✅ Готово.\nОбновлено постов: {ok}\nОшибок: {fail}")
+    await message.answer(f"✅ Готово.\nОбновлено постов: {ok}\nОшибок: {fail}\n\n"
+                         "Хештеги и строка типа объявления приведены к текущему виду.")
 
 
 # ---------- ВОССТАНОВЛЕНИЕ ----------
@@ -3157,6 +3304,7 @@ async def on_successful_payment(message: Message, state: FSMContext):
             or re.fullmatch(rf"renew_\d+_{user_id}", payload)
             or re.fullmatch(rf"promote_\d+_{user_id}", payload))
     if not owns:
+        await flag_suspicious("чужой payload")
         await audit(f"🚨 <b>Чужой payload</b>\nUser: <code>{user_id}</code>\n"
                     f"Payload: <code>{escape_html(payload)}</code>\nУслуга НЕ выдана.")
         return
@@ -3170,12 +3318,12 @@ async def on_successful_payment(message: Message, state: FSMContext):
         api_failed = True
         log("get_star_transactions failed:", e)
     if not verified_tx and not api_failed:
+        await flag_suspicious("платёж не подтверждён")
         await bot.send_message(ADMIN_ID,
                                f"🚨 <b>Поддельный платёж?</b>\nUser: <code>{user_id}</code>\n"
                                f"Charge: <code>{escape_html(charge_id)}</code>\n"
                                f"Payload: <code>{escape_html(payload)}</code>\n"
                                "Транзакция не найдена у Telegram. Услуга НЕ выдана.", parse_mode="HTML")
-        await audit(f"🚨 Платёж не подтверждён Telegram: <code>{escape_html(charge_id)}</code>")
         return
 
     async with aiosqlite.connect(DB_PATH) as db:
@@ -3237,9 +3385,7 @@ async def on_successful_payment(message: Message, state: FSMContext):
     await message.answer("✅ Оплата получена!\n\n" + FORM_INTRO, reply_markup=ad_type_kb())
 
 
-# ============================================================
-#  НОВОСТИ
-# ============================================================
+# ================== НОВОСТИ (часть 1: HTTP и картинки) ==================
 NEWS_NS = {"media": "http://search.yahoo.com/mrss/",
            "content": "http://purl.org/rss/1.0/modules/content/"}
 ATOM = "{http://www.w3.org/2005/Atom}"
@@ -3259,137 +3405,144 @@ async def news_set_enabled(flag: bool):
         await db.commit()
 
 
-async def _news_http(url: str, max_bytes: int = 3_000_000):
+async def _news_http(url: str, max_bytes: int = 3_000_000, referer: str = None):
+    """Возвращает (байты, content-type, финальный URL после редиректов)."""
+    headers = {
+        "User-Agent": NEWS_BROWSER_UA,
+        "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/*;q=0.8,*/*;q=0.7",
+    }
+    if referer:
+        headers["Referer"] = referer
     timeout = aiohttp.ClientTimeout(total=NEWS_HTTP_TIMEOUT)
-    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": NEWS_UA}) as s:
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as s:
         async with s.get(url, allow_redirects=True) as r:
             if r.status != 200:
                 raise RuntimeError(f"HTTP {r.status}")
             ctype = (r.headers.get("Content-Type") or "").lower()
+            final_url = str(r.url)
             buf = bytearray()
             async for chunk in r.content.iter_chunked(65536):
                 buf.extend(chunk)
                 if len(buf) >= max_bytes:
                     break
-            return bytes(buf), ctype
+            return bytes(buf), ctype, final_url
 
 
-def _news_clean_html(raw: str) -> str:
-    if not raw:
+def _news_decode_gnews(url: str) -> str:
+    """Достаёт прямой адрес статьи из base64-ссылки Google News."""
+    if "news.google.com" not in url or "/articles/" not in url:
         return ""
-    txt = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", raw)
-    txt = re.sub(r"(?s)<[^>]+>", " ", txt)
-    txt = _htmlmod.unescape(txt)
-    return re.sub(r"\s+", " ", txt).strip()
-
-
-def _news_first_img(raw: str) -> str:
-    if not raw:
-        return ""
-    m = re.search(r'<img[^>]+src=["\']([^"\']+)["\']', raw, re.I)
-    return _htmlmod.unescape(m.group(1)) if m else ""
-
-
-def _news_dt(value: str):
-    if not value:
-        return datetime.now()
     try:
-        return parsedate_to_datetime(value).replace(tzinfo=None)
-    except Exception:
-        pass
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).replace(tzinfo=None)
-    except Exception:
-        return datetime.now()
-
-
-def _gnews(query: str) -> str:
-    return ("https://news.google.com/rss/search?q=" + quote(query) + "&hl=ru&gl=RU&ceid=RU:ru")
-
-
-def _news_parse(xml_bytes: bytes, feed_url: str) -> list:
-    try:
-        root = ET.fromstring(xml_bytes)
-    except Exception:
-        return []
-    host = urlparse(feed_url).netloc.replace("www.", "")
-    items = []
-    for it in root.iter("item"):
-        title = _news_clean_html(it.findtext("title") or "")
-        link = (it.findtext("link") or "").strip()
-        desc = it.findtext("description") or ""
-        enc_html = it.findtext("content:encoded", namespaces=NEWS_NS) or ""
-        summary = _news_clean_html(desc) or _news_clean_html(enc_html)
-        guid = (it.findtext("guid") or link or title).strip()
-        pub = _news_dt(it.findtext("pubDate") or "")
-        src_el = it.find("source")
-        source = (src_el.text or "").strip() if src_el is not None else host
-        img = ""
-        enc = it.find("enclosure")
-        if enc is not None and (enc.get("type") or "").startswith("image"):
-            img = enc.get("url") or ""
-        if not img:
-            for tag in ("media:content", "media:thumbnail"):
-                el = it.find(tag, NEWS_NS)
-                if el is not None and el.get("url"):
-                    img = el.get("url")
-                    break
-        if not img:
-            img = _news_first_img(enc_html) or _news_first_img(desc)
-        items.append({"title": title[:NEWS_TITLE_MAX], "summary": summary[:NEWS_SUMMARY_MAX],
-                      "url": link, "source": source, "guid": guid, "dt": pub,
-                      "img": urljoin(link or feed_url, img) if img else ""})
-    if not items:
-        for it in root.iter(ATOM + "entry"):
-            title = _news_clean_html(it.findtext(ATOM + "title") or "")
-            link = ""
-            for ln in it.findall(ATOM + "link"):
-                if (ln.get("rel") or "alternate") == "alternate":
-                    link = ln.get("href") or ""
-                    break
-            body = it.findtext(ATOM + "content") or it.findtext(ATOM + "summary") or ""
-            guid = (it.findtext(ATOM + "id") or link or title).strip()
-            pub = _news_dt(it.findtext(ATOM + "updated") or it.findtext(ATOM + "published") or "")
-            img = _news_first_img(body)
-            items.append({"title": title[:NEWS_TITLE_MAX],
-                          "summary": _news_clean_html(body)[:NEWS_SUMMARY_MAX],
-                          "url": link, "source": host, "guid": guid, "dt": pub,
-                          "img": urljoin(link or feed_url, img) if img else ""})
-    return items
-
-
-async def _news_og_image(page_url: str) -> str:
-    try:
-        raw, ctype = await _news_http(page_url, max_bytes=400_000)
-        if "html" not in ctype:
-            return ""
-        text = raw.decode("utf-8", "ignore")
-        for pat in (r'property=["\']og:image(?::secure_url)?["\'][^>]*content=["\']([^"\']+)',
-                    r'content=["\']([^"\']+)["\'][^>]*property=["\']og:image',
-                    r'name=["\']twitter:image["\'][^>]*content=["\']([^"\']+)',
-                    r'content=["\']([^"\']+)["\'][^>]*name=["\']twitter:image'):
-            m = re.search(pat, text, re.I)
-            if m:
-                return urljoin(page_url, _htmlmod.unescape(m.group(1)))
+        import base64
+        token = url.split("/articles/")[1].split("?")[0]
+        raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+        m = re.search(rb"https?://[^\x00-\x20\x7f\"'<>\\]+", raw)
+        if m:
+            cand = m.group(0).decode("utf-8", "ignore")
+            if "news.google.com" not in cand:
+                return cand
     except Exception:
         pass
     return ""
 
 
-async def _news_download_image(url: str):
+async def _news_resolve_url(url: str) -> str:
+    if "news.google.com" not in url:
+        return url
+    direct = _news_decode_gnews(url)
+    if direct:
+        return direct
+    try:
+        raw, _, final_url = await _news_http(url, max_bytes=400_000)
+        if "news.google.com" not in final_url:
+            return final_url
+        text = raw.decode("utf-8", "ignore")
+        for pat in (r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\']([^"\']+)',
+                    r'property=["\']og:url["\'][^>]*content=["\']([^"\']+)',
+                    r'content=["\']([^"\']+)["\'][^>]*property=["\']og:url',
+                    r'data-n-au=["\']([^"\']+)',
+                    r'<a[^>]+href=["\'](https?://(?!news\.google\.com)[^"\']+)["\']'):
+            m = re.search(pat, text, re.I)
+            if m:
+                cand = _htmlmod.unescape(m.group(1))
+                if cand.startswith("http") and "news.google.com" not in cand:
+                    return cand
+    except Exception:
+        pass
+    return url
+
+
+def _news_img_candidates(html: str, base_url: str) -> list:
+    out = []
+
+    def add(u):
+        if not u:
+            return
+        u = _htmlmod.unescape(u.strip())
+        if u.startswith("//"):
+            u = "https:" + u
+        elif not u.startswith("http"):
+            u = urljoin(base_url, u)
+        if u.startswith("http") and u not in out:
+            out.append(u)
+
+    for pat in (r'property=["\']og:image:secure_url["\'][^>]*content=["\']([^"\']+)',
+                r'property=["\']og:image["\'][^>]*content=["\']([^"\']+)',
+                r'content=["\']([^"\']+)["\'][^>]*property=["\']og:image',
+                r'name=["\']twitter:image(?::src)?["\'][^>]*content=["\']([^"\']+)',
+                r'content=["\']([^"\']+)["\'][^>]*name=["\']twitter:image',
+                r'itemprop=["\']image["\'][^>]*content=["\']([^"\']+)',
+                r'<link[^>]+rel=["\']image_src["\'][^>]+href=["\']([^"\']+)'):
+        for m in re.finditer(pat, html, re.I):
+            add(m.group(1))
+
+    for m in re.finditer(r'"image"\s*:\s*(\[[^\]]*\]|"[^"]+"|\{[^}]*\})', html, re.I):
+        for u in re.findall(r'https?://[^"\\\s]+', m.group(1)):
+            add(u)
+
+    for m in re.finditer(r'<img[^>]+>', html, re.I):
+        tag = m.group(0)
+        for attr in ("data-src", "data-lazy-src", "data-original", "data-echo", "src"):
+            mm = re.search(rf'{attr}=["\']([^"\']+)["\']', tag, re.I)
+            if mm:
+                add(mm.group(1))
+                break
+        mm = re.search(r'srcset=["\']([^"\']+)["\']', tag, re.I)
+        if mm:
+            parts = [p.strip().split(" ")[0] for p in mm.group(1).split(",") if p.strip()]
+            if parts:
+                add(parts[-1])
+    return out
+
+
+async def _news_article_images(page_url: str) -> list:
+    try:
+        raw, ctype, final_url = await _news_http(page_url, max_bytes=900_000)
+    except Exception:
+        return []
+    if "html" not in ctype:
+        return []
+    return _news_img_candidates(raw.decode("utf-8", "ignore"), final_url)
+
+
+async def _news_download_image(url: str, referer: str = None):
     if not url:
         return None
     if url.startswith("//"):
         url = "https:" + url
     if not url.lower().startswith(("http://", "https://")):
         return None
-    if url.lower().split("?")[0].endswith((".svg", ".ico", ".avif", ".heic")):
+    low = url.lower().split("?")[0]
+    if low.endswith((".svg", ".ico", ".heic", ".heif", ".tif", ".tiff", ".bmp")):
+        return None
+    if any(w in low for w in NEWS_IMG_SKIP):
         return None
     try:
-        data, _ = await _news_http(url, max_bytes=NEWS_IMG_MAX)
+        data, _, _ = await _news_http(url, max_bytes=NEWS_IMG_MAX, referer=referer)
     except Exception:
         return None
-    if not data or len(data) < 1000:
+    if not data or len(data) < 5000:
         return None
     if data[:3] == b"\xff\xd8\xff":
         return data
@@ -3402,6 +3555,41 @@ async def _news_download_image(url: str):
     return None
 
 
+async def _stock_image(topic: str):
+    """Ищет тематическое фото из открытых источников (Wikimedia, Openverse)."""
+    for kw in TOPIC_IMAGE_KEYWORDS.get(topic, []):
+        try:
+            api = ("https://commons.wikimedia.org/w/api.php?action=query"
+                   f"&generator=search&gsrsearch={quote(kw)}&gsrlimit=3"
+                   "&gsrnamespace=6&prop=imageinfo&iiprop=url&format=json")
+            data, _, _ = await _news_http(api, max_bytes=200_000)
+            js = json.loads(data.decode("utf-8", "ignore"))
+            pages = (js.get("query") or {}).get("pages") or {}
+            for pg in pages.values():
+                url = ((pg.get("imageinfo") or [{}])[0].get("url") or "")
+                low = url.lower()
+                if low.endswith((".svg", ".gif")) or "logo" in low:
+                    continue
+                img = await _news_download_image(url, referer="https://commons.wikimedia.org/")
+                if img:
+                    return img
+        except Exception:
+            pass
+        try:
+            api = f"https://api.openverse.org/v1/images/?q={quote(kw)}&page_size=1"
+            data, _, _ = await _news_http(api, max_bytes=200_000)
+            js = json.loads(data.decode("utf-8", "ignore"))
+            results = js.get("results") or []
+            if results:
+                url = results[0].get("url") or ""
+                img = await _news_download_image(url, referer="https://openverse.org/")
+                if img:
+                    return img
+        except Exception:
+            pass
+    return None
+
+
 async def _news_fallback_photo(topic: str):
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT file_id FROM news_photos WHERE topic=? "
@@ -3409,6 +3597,9 @@ async def _news_fallback_photo(topic: str):
             row = await cur.fetchone()
     return row[0] if row else None
 
+# ============================================================
+#  ЧАСТЬ 5/5
+# ============================================================
 
 def news_caption(row, preview: bool = False) -> str:
     cfg = NEWS_TOPICS.get(row_get(row, "topic", ""), {})
@@ -3450,7 +3641,7 @@ async def news_collect(topic: str, want: int = NEWS_PER_TOPIC) -> list:
     seen_titles = set()
     for u in urls:
         try:
-            raw, _ = await _news_http(u)
+            raw, _, _ = await _news_http(u)
         except Exception as e:
             log(f"news feed {u}:", e)
             continue
@@ -3469,20 +3660,28 @@ async def news_collect(topic: str, want: int = NEWS_PER_TOPIC) -> list:
             pool.append(it)
     pool.sort(key=lambda x: x["dt"], reverse=True)
     picked = []
+    checked = 0
     for it in pool:
-        if len(picked) >= want:
+        if len(picked) >= want or checked >= 12:
             break
-        img_bytes = await _news_download_image(it["img"])
+        checked += 1
+        page_url = await _news_resolve_url(it["url"])
+        img_bytes = await _news_download_image(it["img"], referer=page_url)
         if not img_bytes:
-            img_bytes = await _news_download_image(await _news_og_image(it["url"]))
+            for cand in (await _news_article_images(page_url))[:6]:
+                img_bytes = await _news_download_image(cand, referer=page_url)
+                if img_bytes:
+                    break
+        if not img_bytes:
+            img_bytes = await _stock_image(topic)
         fallback = None if img_bytes else await _news_fallback_photo(topic)
+        if not img_bytes and not fallback:
+            continue
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("INSERT OR IGNORE INTO news_seen (guid, topic, created_at) VALUES (?,?,?)",
                              (it["guid"], topic, datetime.now().isoformat()))
             await db.commit()
-        if not img_bytes and not fallback:
-            continue
-        picked.append({**it, "bytes": img_bytes, "fallback": fallback})
+        picked.append({**it, "url": page_url, "bytes": img_bytes, "fallback": fallback})
     return picked
 
 
@@ -3817,7 +4016,7 @@ async def cmd_news_check(message: types.Message):
         ok = bad = total = 0
         for u in list(cfg["feeds"]) + [_gnews(q) for q in cfg["queries"]]:
             try:
-                raw, _ = await _news_http(u)
+                raw, _, _ = await _news_http(u)
                 items = _news_parse(raw, u)
                 if items:
                     ok += 1
@@ -3859,7 +4058,146 @@ async def cmd_news_stats(message: types.Message):
         f"🧠 Всего просмотрено: {seen}", parse_mode="HTML")
 
 
-# ---------- ФОНОВЫЕ ЗАДАЧИ ----------
+@dp.message(Command("news_img"))
+async def cmd_news_img(message: types.Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        await message.answer("Использование: <code>/news_img ссылка_на_статью</code>",
+                             parse_mode="HTML")
+        return
+    status = await message.answer("🔎 Ищу картинку…")
+    page = await _news_resolve_url(parts[1].strip())
+    cands = await _news_article_images(page)
+    lines = [f"Статья: {escape_html(page)}", f"Кандидатов: {len(cands)}"]
+    got = None
+    for i, c in enumerate(cands[:6], 1):
+        data = await _news_download_image(c, referer=page)
+        mark = f"✅ {len(data)//1024} КБ" if data else "❌"
+        if data and not got:
+            got = data
+        lines.append(f"{i}. {mark} {escape_html(c[:90])}")
+    try:
+        await status.edit_text("\n".join(lines)[:4000])
+    except Exception:
+        await message.answer("\n".join(lines)[:4000])
+    if got:
+        await message.answer_photo(photo=BufferedInputFile(got, filename="test.jpg"),
+                                   caption="✅ Вот эту картинку бот поставит в пост")
+    else:
+        await message.answer("❌ Подходящей картинки нет — сайт закрыт или формат не поддержан.")
+
+
+@dp.message(Command("news_reset"))
+async def cmd_news_reset(message: types.Message):
+    if not await require_sudo(message):
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    topic = parts[1].strip() if len(parts) > 1 else ""
+    if topic not in NEWS_TOPICS and topic != "all":
+        await message.answer(
+            "Использование: <code>/news_reset tech | fashion | art | world | all</code>\n\n"
+            "Сбрасывает отметки «просмотрено», чтобы новости собрались заново.\n"
+            "Объявления и платежи не затрагиваются.", parse_mode="HTML")
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        if topic == "all":
+            cur = await db.execute("DELETE FROM news_seen")
+        else:
+            cur = await db.execute("DELETE FROM news_seen WHERE topic=?", (topic,))
+        n = cur.rowcount
+        await db.commit()
+    await audit(f"♻️ Сброс отметок новостей: {topic}, {n} шт.")
+    await message.answer(f"♻️ Сброшено отметок: {n}\nТеперь выполните /news")
+
+
+# ================== RSS ==================
+def _news_clean_html(raw: str) -> str:
+    if not raw:
+        return ""
+    txt = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", raw)
+    txt = re.sub(r"(?s)<[^>]+>", " ", txt)
+    txt = _htmlmod.unescape(txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _news_first_img(raw: str) -> str:
+    if not raw:
+        return ""
+    m = re.search(r'<img[^>]+src=["\']([^"\']+)["\']', raw, re.I)
+    return _htmlmod.unescape(m.group(1)) if m else ""
+
+
+def _news_dt(value: str):
+    if not value:
+        return datetime.now()
+    try:
+        return parsedate_to_datetime(value).replace(tzinfo=None)
+    except Exception:
+        pass
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).replace(tzinfo=None)
+    except Exception:
+        return datetime.now()
+
+
+def _gnews(query: str) -> str:
+    return "https://news.google.com/rss/search?q=" + quote(query) + "&hl=ru&gl=RU&ceid=RU:ru"
+
+
+def _news_parse(xml_bytes: bytes, feed_url: str) -> list:
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return []
+    host = urlparse(feed_url).netloc.replace("www.", "")
+    items = []
+    for it in root.iter("item"):
+        title = _news_clean_html(it.findtext("title") or "")
+        link = (it.findtext("link") or "").strip()
+        desc = it.findtext("description") or ""
+        enc_html = it.findtext("content:encoded", namespaces=NEWS_NS) or ""
+        summary = _news_clean_html(desc) or _news_clean_html(enc_html)
+        guid = (it.findtext("guid") or link or title).strip()
+        pub = _news_dt(it.findtext("pubDate") or "")
+        src_el = it.find("source")
+        source = (src_el.text or "").strip() if src_el is not None else host
+        img = ""
+        enc = it.find("enclosure")
+        if enc is not None and (enc.get("type") or "").startswith("image"):
+            img = enc.get("url") or ""
+        if not img:
+            for tag in ("media:content", "media:thumbnail"):
+                el = it.find(tag, NEWS_NS)
+                if el is not None and el.get("url"):
+                    img = el.get("url")
+                    break
+        if not img:
+            img = _news_first_img(enc_html) or _news_first_img(desc)
+        items.append({"title": title[:NEWS_TITLE_MAX], "summary": summary[:NEWS_SUMMARY_MAX],
+                      "url": link, "source": source, "guid": guid, "dt": pub,
+                      "img": urljoin(link or feed_url, img) if img else ""})
+    if not items:
+        for it in root.iter(ATOM + "entry"):
+            title = _news_clean_html(it.findtext(ATOM + "title") or "")
+            link = ""
+            for ln in it.findall(ATOM + "link"):
+                if (ln.get("rel") or "alternate") == "alternate":
+                    link = ln.get("href") or ""
+                    break
+            body = it.findtext(ATOM + "content") or it.findtext(ATOM + "summary") or ""
+            guid = (it.findtext(ATOM + "id") or link or title).strip()
+            pub = _news_dt(it.findtext(ATOM + "updated") or it.findtext(ATOM + "published") or "")
+            img = _news_first_img(body)
+            items.append({"title": title[:NEWS_TITLE_MAX],
+                          "summary": _news_clean_html(body)[:NEWS_SUMMARY_MAX],
+                          "url": link, "source": host, "guid": guid, "dt": pub,
+                          "img": urljoin(link or feed_url, img) if img else ""})
+    return items
+
+
+# ================== ФОНОВЫЕ ЗАДАЧИ ==================
 async def expire_loop():
     while True:
         try:
@@ -3939,6 +4277,14 @@ async def watchdog_loop():
     while True:
         await asyncio.sleep(300)
         try:
+            async with aiosqlite.connect(DB_PATH) as db:
+                async with db.execute("PRAGMA quick_check") as cur:
+                    res = (await cur.fetchone())[0]
+            if res != "ok":
+                await bot.send_message(
+                    ADMIN_ID,
+                    f"🚨 <b>База повреждена!</b>\n<code>{escape_html(res)}</code>\n\n"
+                    "Сделайте /backup и восстановите из последней копии.", parse_mode="HTML")
             base_url = _env("RENDER_EXTERNAL_URL")
             if not base_url:
                 continue
@@ -3961,7 +4307,7 @@ async def watchdog_loop():
             log("watchdog:", e)
 
 
-# ---------- МЕНЮ КОМАНД: только владелец ----------
+# ================== МЕНЮ КОМАНД ==================
 async def setup_bot_commands():
     user_commands = [
         BotCommand(command="start", description="🏡 Запустить / Главное меню"),
@@ -3982,6 +4328,8 @@ async def setup_bot_commands():
         BotCommand(command="newsphoto", description="🖼 Резервные фото для новостей"),
         BotCommand(command="news_check", description="🔎 Проверить ленты новостей"),
         BotCommand(command="news_stats", description="📈 Статистика новостей"),
+        BotCommand(command="news_img", description="🔎 Проверить картинку статьи"),
+        BotCommand(command="news_reset", description="♻️ Сбросить отметки новостей"),
         BotCommand(command="stats", description="📊 Статистика по разделам"),
         BotCommand(command="check_ads", description="📋 Последние 30 объявлений"),
         BotCommand(command="dbinfo", description="🗂 Схема и целостность базы"),
@@ -3990,7 +4338,7 @@ async def setup_bot_commands():
         BotCommand(command="users", description="👥 Список пользователей"),
         BotCommand(command="backup", description="💾 Выгрузить бэкап"),
         BotCommand(command="restore", description="📥 Восстановить базу"),
-        BotCommand(command="fix_tags", description="♻️ Починить хештеги"),
+        BotCommand(command="fix_tags", description="♻️ Обновить посты в каналах"),
         BotCommand(command="chat_clean", description="🧹 Убрать клавиатуру в чате"),
         BotCommand(command="chat_reset", description="♻️ Сброс меню в чате"),
         BotCommand(command="chat_unpin", description="📌 Открепить в чате"),
@@ -4010,7 +4358,7 @@ async def setup_bot_commands():
             log(f"set_my_commands {type(scope).__name__}:", e)
 
 
-# ---------- FALLBACK (последними!) ----------
+# ================== FALLBACK (последними!) ==================
 @dp.message(~F.text, F.chat.type == ChatType.PRIVATE)
 async def handle_non_text(message: types.Message, state: FSMContext):
     if (message.successful_payment or message.pinned_message
@@ -4025,7 +4373,8 @@ async def handle_non_text(message: types.Message, state: FSMContext):
         await message.answer("📁 Пришлите файлы базы как ДОКУМЕНТ.", reply_markup=restore_kb())
         return
     if current == NewsEdit.waiting_photo.state:
-        await message.answer("🖼 Пришлите именно ФОТО для резерва новостей.", reply_markup=news_photo_kb())
+        await message.answer("🖼 Пришлите именно ФОТО для резерва новостей.",
+                             reply_markup=news_photo_kb())
         return
     await message.answer("📎 Я понимаю только текстовые сообщения.\n"
                          "Напишите текстом или воспользуйтесь меню ниже 👇", reply_markup=bottom_menu())
@@ -4042,7 +4391,47 @@ async def fallback_text(message: types.Message):
                          reply_markup=bottom_menu())
 
 
-# ---------- ЗАПУСК ----------
+# ================== ЗАПУСК ==================
+@web.middleware
+async def webhook_guard(request, handler):
+    if request.path != "/webhook":
+        return await handler(request)
+
+    ip = (request.headers.get("X-Forwarded-For") or request.remote or "").split(",")[-1].strip()
+    now = time.time()
+    rec = _webhook_bad.get(ip)
+    if rec and rec[0] >= WEBHOOK_BAD_LIMIT and now - rec[1] < WEBHOOK_BAN_SECONDS:
+        raise web.HTTPForbidden(text="banned")
+
+    got = request.headers.get("X-Telegram-Bot-Api-Secret-Token") or ""
+    if not hmac.compare_digest(got, WEBHOOK_SECRET):
+        count = (rec[0] + 1) if rec and now - rec[1] < WEBHOOK_BAN_SECONDS else 1
+        _webhook_bad[ip] = [count, now]
+        if count == WEBHOOK_BAD_LIMIT:
+            log(f"webhook: IP {ip} забанен ({count} неверных секретов)")
+            try:
+                await bot.send_message(
+                    ADMIN_ID,
+                    f"🚨 <b>Атака на вебхук</b>\n\nIP: <code>{escape_html(ip)}</code>\n"
+                    f"{count} запросов с неверным секретом.\n"
+                    f"IP заблокирован на {WEBHOOK_BAN_SECONDS // 60} мин.", parse_mode="HTML")
+            except Exception:
+                pass
+        raise web.HTTPUnauthorized(text="bad secret")
+
+    if WEBHOOK_CHECK_IP:
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            raise web.HTTPForbidden(text="bad ip")
+        if not any(addr in net for net in TELEGRAM_NETS):
+            raise web.HTTPForbidden(text="not telegram")
+
+    if len(_webhook_bad) > 5000:
+        _webhook_bad.clear()
+    return await handler(request)
+
+
 async def on_startup(bot: Bot):
     await init_db()
     await setup_bot_commands()
@@ -4067,7 +4456,7 @@ async def health_check(request):
 
 async def main():
     await init_db()
-    app = web.Application(client_max_size=1024 * 1024)
+    app = web.Application(client_max_size=1024 * 1024, middlewares=[webhook_guard])
     app.router.add_get("/", health_check)
     SimpleRequestHandler(dispatcher=dp, bot=bot,
                          secret_token=WEBHOOK_SECRET).register(app, path="/webhook")
@@ -4076,6 +4465,7 @@ async def main():
     dp.callback_query.outer_middleware(AdminErrorMiddleware())
     dp.message.outer_middleware(PrivateOnlyMiddleware())
     dp.callback_query.outer_middleware(PrivateOnlyMiddleware())
+    dp.callback_query.outer_middleware(CallbackGuardMiddleware())
     dp.message.outer_middleware(PanicMiddleware())
     dp.callback_query.outer_middleware(PanicMiddleware())
     dp.message.outer_middleware(RateLimitMiddleware(rate=0.7, burst=6))
