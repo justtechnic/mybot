@@ -1,5 +1,5 @@
 # ============================================================
-#  JustTrade — bot.py  (Telegram-хранилище бэкапов)
+#  JustTrade — bot.py  (финальная версия)
 #  ЧАСТЬ 1/5. Склейте части 1 → 2 → 3 → 4 → 5 в один файл bot.py
 # ============================================================
 import os
@@ -69,10 +69,10 @@ BACKUP_PASSWORD = _env("BACKUP_PASSWORD")
 _audit_raw = _env("AUDIT_CHAT_ID")
 AUDIT_CHAT_ID = int(_audit_raw) if re.fullmatch(r"-?\d{5,20}", _audit_raw or "") else None
 
-# ---------- Telegram-хранилище бэкапов ----------
 _backup_raw = _env("BACKUP_CHAT_ID")
 BACKUP_CHAT_ID = int(_backup_raw) if re.fullmatch(r"-?\d{5,20}", _backup_raw or "") else None
 BACKUP_KEEP_LOCAL = 12
+BACKUP_INTERVAL = int(_env("BACKUP_INTERVAL", "1800") or "1800")
 
 if not TOKEN:
     raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
@@ -83,7 +83,6 @@ if ADMIN_PIN and not re.fullmatch(r"\d{6,12}", ADMIN_PIN):
 if BACKUP_PASSWORD and not CRYPTO_OK:
     print("WARNING: BACKUP_PASSWORD задан, но нет cryptography — бэкапы отправляться не будут")
 
-# ---------- каналы по разделам ----------
 SECTION_CHANNELS = {
     "Электроника": ["@JustTechnic", "@baraholkamskkupiproday"],
     "Одежда": ["@JstBranded"],
@@ -164,7 +163,6 @@ def ad_type_label(value) -> str:
     return AD_TYPE_LABELS.get(str(value or "").strip().lower(), "💵 Продам")
 
 
-# ---------- новости ----------
 NEWS_CHANNEL = _env("NEWS_CHANNEL", "@JustNovelty")
 NEWS_INTERVAL = int(_env("NEWS_INTERVAL", "3600") or "3600")
 NEWS_PER_TOPIC = 1
@@ -232,7 +230,6 @@ TOPIC_IMAGE_KEYWORDS = {
     "world": ["наука", "космос", "природа"],
 }
 
-# ---------- защита ----------
 PIN_FAILS: Dict[int, list] = {}
 PIN_MAX_FAILS = 3
 PIN_LOCK_SECONDS = 900
@@ -248,7 +245,8 @@ SUSPICIOUS: Dict[str, list] = {}
 SUSPICIOUS_LIMIT = 5
 SUSPICIOUS_WINDOW = 600
 
-bot = Bot(token=TOKEN, default=DefaultBotProperties(link_preview_is_disabled=True))
+bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode="HTML",
+                                                  link_preview_is_disabled=True))
 dp = Dispatcher(storage=MemoryStorage())
 
 
@@ -275,7 +273,6 @@ class NewsEdit(StatesGroup):
     waiting_photo = State()
 
 
-# ================== ЗАЩИТА ==================
 def scrub(text) -> str:
     s = str(text)
     for secret in (TOKEN, WEBHOOK_SECRET, ADMIN_PIN, BACKUP_PASSWORD):
@@ -334,14 +331,13 @@ async def flag_suspicious(kind: str):
         try:
             await bot.send_message(
                 ADMIN_ID,
-                f"🚨 <b>Бот автоматически закрыт</b>\n\n{cnt} подозрительных событий «{kind}» "
+                f"🚨 Бот автоматически закрыт\n\n{cnt} подозрительных событий «{kind}» "
                 f"за {SUSPICIOUS_WINDOW // 60} минут.\n\nОткрыть: /sudo PIN → /panic off",
                 parse_mode="HTML")
         except Exception:
             pass
 
 
-# ================== ШИФРОВАНИЕ ==================
 def _derive_key(password: str, salt: bytes) -> bytes:
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000, 32)
 
@@ -376,18 +372,13 @@ async def make_snapshot() -> str:
     return path
 
 
-# ================== TELEGRAM-ХРАНИЛИЩЕ ==================
 async def send_backup_to_telegram(local_path: str, caption: str) -> bool:
-    """Отправляет бэкап в канал и закрепляет. Закрепление = указатель на последний бэкап."""
     if BACKUP_CHAT_ID is None:
         log("BACKUP_CHAT_ID не задан — хранилище отключено")
         return False
     try:
-        msg = await bot.send_document(
-            BACKUP_CHAT_ID,
-            FSInputFile(local_path),
-            caption=caption,
-            disable_notification=True)
+        msg = await bot.send_document(BACKUP_CHAT_ID, FSInputFile(local_path),
+                                      caption=caption, disable_notification=True)
         try:
             await bot.pin_chat_message(BACKUP_CHAT_ID, msg.message_id,
                                        disable_notification=True)
@@ -401,7 +392,6 @@ async def send_backup_to_telegram(local_path: str, caption: str) -> bool:
 
 
 async def restore_from_telegram(local_path: str) -> bool:
-    """Читает закреплённое сообщение канала, скачивает базу."""
     if BACKUP_CHAT_ID is None:
         log("BACKUP_CHAT_ID не задан — автовосстановление недоступно")
         return False
@@ -421,13 +411,11 @@ async def restore_from_telegram(local_path: str) -> bool:
         if not (is_enc or name.endswith((".db", ".db3", ".sqlite", ".sqlite3"))):
             log(f"Закреплён не файл базы: {name}")
             return False
-
         os.makedirs(BACKUP_DIR, exist_ok=True)
         tmp = os.path.join(BACKUP_DIR, f"tg_restore_{int(time.time())}" +
                            (".dbenc" if is_enc else ".db"))
         tg_file = await bot.get_file(doc.file_id)
         await bot.download_file(tg_file.file_path, tmp)
-
         if is_enc:
             if not (CRYPTO_OK and BACKUP_PASSWORD):
                 log("Бэкап зашифрован, но нет BACKUP_PASSWORD/cryptography")
@@ -438,7 +426,6 @@ async def restore_from_telegram(local_path: str) -> bool:
         else:
             shutil.move(tmp, local_path)
             tmp = None
-
         with open(local_path, "rb") as f:
             if f.read(16) != b"SQLite format 3\x00":
                 raise ValueError("скачанный файл не SQLite")
@@ -455,7 +442,6 @@ async def restore_from_telegram(local_path: str) -> bool:
         return False
 
 
-# ================== ХЕЛПЕРЫ ==================
 def row_get(row, key, default=None):
     if row is None:
         return default
@@ -593,7 +579,6 @@ class TextAnswer(BaseFilter):
         return text not in MENU_BUTTONS
 
 
-# ================== ТЕКСТ ПОСТА ==================
 def build_post_text(ad, status="АКТУАЛЬНО", author_tag=None, author_id=None,
                     verified=False, max_len=MAX_CAPTION) -> str:
     section = get_section(ad)
@@ -622,8 +607,7 @@ def build_post_text(ad, status="АКТУАЛЬНО", author_tag=None, author_id=
         header = "🔥 ТОП\n" + header
     tags_line = " ".join(t for t in (hashtag(section), hashtag(category), hashtag(subcat)) if t)
     head = (f"{header}\n{tags_line}\n{hashtag(city)}\n\n"
-            f"{kind}\n\n"
-            f"📦 {model}\n\n")
+            f"{kind}\n\n📦 {model}\n\n")
     if size_val and size_val != "—":
         head += f"{size_label(section)}: {size_val}\n\n"
     tail = f"\n\n🇷🇺{city}\n💸{price}\n🚛{delivery}\n\n🥷🏻"
@@ -714,22 +698,25 @@ async def rebuild_caption(ad, status="АКТУАЛЬНО", promoted=None, verifi
 async def safe_edit_or_caption(message: types.Message, text: str, reply_markup=None):
     try:
         if getattr(message, "caption", None) is not None:
-            await message.edit_caption(caption=text, reply_markup=reply_markup)
+            await message.edit_caption(caption=text, reply_markup=reply_markup, parse_mode="HTML")
         else:
-            await message.edit_text(text, reply_markup=reply_markup)
+            await message.edit_text(text, reply_markup=reply_markup, parse_mode="HTML")
     except Exception:
         try:
-            await message.answer(text, reply_markup=reply_markup)
+            await message.answer(text, reply_markup=reply_markup, parse_mode="HTML")
         except Exception:
-            pass
+            try:
+                await message.answer(_strip_tags(text), reply_markup=reply_markup)
+            except Exception:
+                pass
 
 
 async def safe_append_and_edit(message: types.Message, suffix: str):
     try:
         if getattr(message, "caption", None) is not None:
-            await message.edit_caption(caption=(message.caption or "") + suffix)
+            await message.edit_caption(caption=(message.caption or "") + suffix, parse_mode="HTML")
         elif getattr(message, "text", None):
-            await message.edit_text(message.text + suffix)
+            await message.edit_text(message.text + suffix, parse_mode="HTML")
     except Exception:
         pass
 
@@ -746,7 +733,6 @@ async def safe_answer(callback: types.CallbackQuery, text: str = None,
         log("callback.answer failed:", e)
 
 
-# ================== БД ==================
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
@@ -1013,7 +999,7 @@ def favorites_menu_kb():
     ])
 
 
-PROMOTE_TEXT = ("🚀 <b>Поднятие объявления в топ</b>\n\n"
+PROMOTE_TEXT = ("🚀 Поднятие объявления в топ\n\n"
                 "Объявление будет закреплено в своём канале на 7 дней с пометкой 🔥 ТОП.\n\n"
                 "Выберите способ оплаты:")
 
@@ -1076,7 +1062,6 @@ def size_step_content(data):
             "12/10/11 или 12/10 см или м (в зависимости от размеренности)."), step_kb("back_to_model")
 
 
-# ================== МИДЛВАРИ ==================
 class PrivateOnlyMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data):
         chat = None
@@ -1206,7 +1191,7 @@ class AdminErrorMiddleware(BaseMiddleware):
                 try:
                     await bot.send_message(
                         ADMIN_ID,
-                        f"⚠️ <b>Ошибка в боте</b>\n\nUser: <code>{uid}</code>\n"
+                        f"⚠️ Ошибка в боте\n\nUser: <code>{uid}</code>\n"
                         f"<code>{escape_html(scrub(e))}</code>\n\n<pre>{escape_html(tb)}</pre>",
                         parse_mode="HTML")
                 except Exception:
@@ -1215,7 +1200,6 @@ class AdminErrorMiddleware(BaseMiddleware):
             raise
 
 
-# ================== КОМАНДЫ ЗАЩИТЫ ==================
 @dp.message(Command("sudo"))
 async def cmd_sudo(message: types.Message):
     if message.from_user.id != ADMIN_ID:
@@ -1242,7 +1226,7 @@ async def cmd_sudo(message: types.Message):
             try:
                 await bot.send_message(
                     ADMIN_ID,
-                    "⛔ <b>3 неверных PIN подряд.</b>\n\nЕсли это не вы — аккаунт может быть "
+                    "⛔ 3 неверных PIN подряд.\n\nЕсли это не вы — аккаунт может быть "
                     "скомпрометирован.\nРекомендую: /panic on, сменить ADMIN_PIN в Render, "
                     "завершить чужие сеансы Telegram.", parse_mode="HTML")
             except Exception:
@@ -1269,7 +1253,7 @@ async def cmd_panic(message: types.Message):
         return
     PANIC["on"] = (mode == "on")
     PANIC["since"] = datetime.now().isoformat() if PANIC["on"] else ""
-    await audit(f"🚨 Panic mode: <b>{mode.upper()}</b>")
+    await audit(f"🚨 Panic mode: {mode.upper()}")
     await message.answer("🔴 Бот закрыт для всех, кроме вас. Выключить: /panic off"
                          if PANIC["on"] else "🟢 Бот снова работает для всех.")
 
@@ -1281,7 +1265,7 @@ async def cmd_security(message: types.Message):
     fails, _ = PIN_FAILS.get(ADMIN_ID, [0, 0])
     tg_backup = "✅" if BACKUP_CHAT_ID else "❌"
     await message.answer(
-        "🔐 <b>Состояние защиты</b>\n\n"
+        "🔐 Состояние защиты\n\n"
         f"Вебхук-секрет: ✅ задан ({len(WEBHOOK_SECRET)} симв.)\n"
         f"Щит вебхука: ✅ включён (бан IP после {WEBHOOK_BAD_LIMIT} ошибок)\n"
         f"Проверка IP Telegram: {'✅ вкл' if WEBHOOK_CHECK_IP else '⬜ выкл'}\n"
@@ -1289,7 +1273,7 @@ async def cmd_security(message: types.Message):
         f"(неверных попыток: {fails}/{PIN_MAX_FAILS})\n"
         f"Режим /sudo: {'🔓 активен' if is_sudo(ADMIN_ID) else '🔒 закрыт'}\n"
         f"Panic mode: {'🔴 ВКЛ' if PANIC['on'] else '🟢 выкл'}\n"
-        f"Фильтр callback: ✅ включён\n"
+        "Фильтр callback: ✅ включён\n"
         f"Аудит-канал: {'✅ ' + str(AUDIT_CHAT_ID) if AUDIT_CHAT_ID else '❌ не задан'}\n"
         f"Шифрование бэкапов: {'✅ включено' if (BACKUP_PASSWORD and CRYPTO_OK) else '❌ выключено'}\n"
         f"Telegram-хранилище: {tg_backup} {BACKUP_CHAT_ID or '(BACKUP_CHAT_ID не задан)'}\n"
@@ -1308,9 +1292,8 @@ async def cmd_chatid(message: types.Message):
     if len(parts) > 1:
         try:
             chat = await bot.get_chat(parts[1].strip())
-            await message.answer(
-                f"{escape_html(chat.title or '')}\n"
-                f"id: <code>{chat.id}</code>\nтип: {chat.type}", parse_mode="HTML")
+            await message.answer(f"{escape_html(chat.title or '')}\n"
+                                 f"id: <code>{chat.id}</code>\nтип: {chat.type}", parse_mode="HTML")
         except Exception as e:
             await message.answer(f"❌ {escape_html(scrub(e))}", parse_mode="HTML")
         return
@@ -1334,7 +1317,7 @@ async def cmd_backup_status(message: types.Message):
         return
     if BACKUP_CHAT_ID is None:
         await message.answer(
-            "❌ <b>Telegram-хранилище не настроено</b>\n\n"
+            "❌ Telegram-хранилище не настроено\n\n"
             "1. Создайте приватный канал\n"
             "2. Добавьте бота админом (отправка + закрепление)\n"
             "3. Узнайте ID: /chatid @username\n"
@@ -1351,7 +1334,7 @@ async def cmd_backup_status(message: types.Message):
                      f"• файл: <code>{escape_html(doc.file_name or '—')}</code>\n"
                      f"• размер: {(doc.file_size or 0)//1024} КБ\n"
                      f"• дата: {(pinned.date.strftime('%d.%m.%Y %H:%M') if pinned.date else '—')}\n\n"
-                     f"✅ Автовосстановление готово")
+                     "✅ Автовосстановление готово")
         else:
             info += "⚠️ Закреплённого бэкапа нет.\nВыполните /sudo PIN → /backup"
         await message.answer(info, parse_mode="HTML")
@@ -1360,7 +1343,6 @@ async def cmd_backup_status(message: types.Message):
                              "Проверьте, что бот — админ канала.", parse_mode="HTML")
 
 
-# ================== КОМАНДЫ ПОЛЬЗОВАТЕЛЯ ==================
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
     await state.clear()
@@ -1425,14 +1407,14 @@ async def cmd_my_lots(message: types.Message):
 
 @dp.message(Command("subs"))
 async def cmd_subs(message: types.Message):
-    await message.answer("🔔 <b>Подписки на новые объявления</b>\n\n"
+    await message.answer("🔔 Подписки на новые объявления\n\n"
                          "Работают по всем разделам: Электроника, Одежда, Искусство.",
                          reply_markup=subscriptions_menu_kb(), parse_mode="HTML")
 
 
 @dp.message(Command("help"))
 async def cmd_help(message: types.Message):
-    await message.answer("❓ <b>Помощь</b>\n\nВыберите раздел:",
+    await message.answer("❓ Помощь\n\nВыберите раздел:",
                          reply_markup=help_menu_kb(with_back=False), parse_mode="HTML")
 
 
@@ -1563,12 +1545,10 @@ async def cb_my_ads(callback: types.CallbackQuery):
     await safe_answer(callback)
 
 
-# ================== ПОИСК ==================
 @dp.callback_query(F.data == "search_menu")
 async def cb_search_menu(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
-    await safe_edit_or_caption(callback.message,
-                               "🔍 <b>Поиск объявлений</b>\n\nВыберите тип поиска:",
+    await safe_edit_or_caption(callback.message, "🔍 Поиск объявлений\n\nВыберите тип поиска:",
                                search_menu_kb())
     await safe_answer(callback)
 
@@ -1693,12 +1673,11 @@ async def _run_search(target_message: types.Message, stype: str, value):
                                 parse_mode="HTML")
 
 
-# ================== ИЗБРАННОЕ ==================
 @dp.callback_query(F.data == "favorites_menu")
 async def cb_favorites_menu(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
     await safe_edit_or_caption(callback.message,
-                               "⭐️ <b>Избранное</b>\n\nСохраняйте объявления, чтобы не потерять.",
+                               "⭐️ Избранное\n\nСохраняйте объявления, чтобы не потерять.",
                                favorites_menu_kb())
     await safe_answer(callback)
 
@@ -1728,7 +1707,7 @@ async def cb_fav_list(callback: types.CallbackQuery):
                                         callback_data=f"unsave_{f['listing_id']}")])
     kb.append([InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")])
     await safe_edit_or_caption(callback.message,
-                               f"⭐️ <b>Избранное</b> ({len(favs)})\n\n" + "\n".join(lines) +
+                               f"⭐️ Избранное ({len(favs)})\n\n" + "\n".join(lines) +
                                "\n\nНажмите, чтобы удалить:",
                                InlineKeyboardMarkup(inline_keyboard=kb))
     await safe_answer(callback)
@@ -1784,7 +1763,7 @@ async def cb_publish(callback: types.CallbackQuery):
 async def cb_pub_package(callback: types.CallbackQuery):
     await safe_edit_or_caption(
         callback.message,
-        "📦 <b>Пакеты объявлений</b>\n\n"
+        "📦 Пакеты объявлений\n\n"
         "Купите пакет и публикуйте без доплаты:\n\n"
         "• 3 поста за 60⭐️ (−15%)\n• 5 постов за 90⭐️ (−28%)\n• 10 постов за 150⭐️ (−40%)\n\n"
         "Баланс виден в профиле. При публикации списывается 1 пост вместо звёзд.",
@@ -1909,7 +1888,7 @@ async def cb_donatepay_done(callback: types.CallbackQuery, state: FSMContext):
     try:
         await bot.send_message(
             ADMIN_ID,
-            f"💰 <b>Заявка DonatePay ({'продление' if context=='renew' else 'публикация'})</b>\n\n"
+            f"💰 Заявка DonatePay ({'продление' if context=='renew' else 'публикация'})\n\n"
             f"{escape_html(callback.from_user.first_name)} ({uname})\n"
             f"ID: <code>{uid}</code>\nОбъявление: <code>{lot_id or 'новое'}</code>\n\n"
             f"Сверьте никнейм в кабинете DonatePay и поступление {STARS_PRICE}₽.",
@@ -1996,7 +1975,7 @@ async def cb_promote_donatepay_done(callback: types.CallbackQuery, state: FSMCon
         [InlineKeyboardButton(text="❌ Отклонить", callback_data=f"dp_reject_{uid}")]])
     try:
         await bot.send_message(ADMIN_ID,
-                               f"💰 <b>Заявка DonatePay (ТОП)</b>\n\n"
+                               f"💰 Заявка DonatePay (ТОП)\n\n"
                                f"{escape_html(callback.from_user.first_name)} ({uname})\n"
                                f"ID: <code>{uid}</code>\nОбъявление #{lot_id}\n\nПроверьте 25₽.",
                                reply_markup=kb, parse_mode="HTML")
@@ -2014,7 +1993,7 @@ async def cb_verify_start(callback: types.CallbackQuery, state: FSMContext):
     await state.update_data(paid_context="verify", donatepay_pending=False)
     await safe_edit_or_caption(
         callback.message,
-        "🛡 <b>Верификация продавца</b>\n\n"
+        "🛡 Верификация продавца\n\n"
         "Галочка «✅ Проверенный продавец» появится в профиле и во всех объявлениях.\n\n"
         "Выберите способ оплаты:",
         InlineKeyboardMarkup(inline_keyboard=[
@@ -2056,7 +2035,7 @@ async def cb_verify_donatepay_done(callback: types.CallbackQuery, state: FSMCont
         [InlineKeyboardButton(text="❌ Отклонить", callback_data=f"dp_reject_{uid}")]])
     try:
         await bot.send_message(ADMIN_ID,
-                               f"🛡 <b>Верификация (DonatePay)</b>\n\n"
+                               f"🛡 Верификация (DonatePay)\n\n"
                                f"{escape_html(callback.from_user.first_name)} "
                                f"(@{callback.from_user.username or 'нет'})\n"
                                f"ID: <code>{uid}</code>\n\nПодтвердите оплату 25₽.",
@@ -2224,7 +2203,6 @@ async def pre_checkout(query: PreCheckoutQuery):
     await query.answer(ok=bool(valid), error_message="Платёж отклонён. Начните заново: /menu")
 
 
-# ================== АНКЕТА ==================
 @dp.callback_query(F.data.startswith("adtype_"))
 async def cb_adtype(callback: types.CallbackQuery, state: FSMContext):
     await state.update_data(ad_type=callback.data.split("_")[1], section=None,
@@ -2936,8 +2914,8 @@ async def cb_remove_ad(callback: types.CallbackQuery):
 async def forget_ask(callback: types.CallbackQuery):
     await safe_edit_or_caption(
         callback.message,
-        "🗑 <b>Удаление ваших данных</b>\n\nБудет удалено безвозвратно:\n"
-        "• все объявления из базы и <b>посты из каналов</b>\n"
+        "🗑 Удаление ваших данных\n\nБудет удалено безвозвратно:\n"
+        "• все объявления из базы и 📢 посты из каналов\n"
         "• подписки и избранное\n• профиль (включая верификацию и баланс постов)\n\n"
         "История платежей остаётся у Telegram.\n\nПродолжить?",
         InlineKeyboardMarkup(inline_keyboard=[
@@ -2979,12 +2957,11 @@ async def forget_yes(callback: types.CallbackQuery, state: FSMContext):
     await safe_answer(callback, "Удалено")
 
 
-# ---------- ПОДПИСКИ ----------
 @dp.callback_query(F.data == "subs_menu")
 async def cb_subs_menu(callback: types.CallbackQuery):
     await safe_edit_or_caption(callback.message,
-                               "🔔 <b>Подписки на новые объявления</b>\n\n"
-                               "Работают по всем разделам.", subscriptions_menu_kb())
+                               "🔔 Подписки на новые объявления\n\nРаботают по всем разделам.",
+                               subscriptions_menu_kb())
     await safe_answer(callback)
 
 
@@ -3064,12 +3041,11 @@ async def cb_sub_del(callback: types.CallbackQuery):
     await cb_sub_list(callback)
 
 
-# ---------- ПОМОЩЬ ----------
 @dp.callback_query(F.data == "help")
 async def cb_help(callback: types.CallbackQuery):
     await safe_edit_or_caption(
         callback.message,
-        "❓ <b>Помощь</b>\n\n📱 Электроника → @JustTechnic\n👕 Одежда → @JstBranded\n"
+        "❓ Помощь\n\n📱 Электроника → @JustTechnic\n👕 Одежда → @JstBranded\n"
         "🎨 Искусство → @JustArtsell\n📰 Новости → @JustNovelty", help_menu_kb())
     await safe_answer(callback)
 
@@ -3082,10 +3058,10 @@ def _help_back_kb():
 @dp.callback_query(F.data == "help_rules")
 async def cb_help_rules(callback: types.CallbackQuery):
     await safe_edit_or_caption(callback.message,
-        "📄 <b>Правила публикации</b>\n\n"
-        "<b>Нельзя:</b> запрещённые товары, пиратские копии, животных, интим-услуги, "
+        "📄 Правила публикации\n\n"
+        "🚫 Нельзя: запрещённые товары, пиратские копии, животных, интим-услуги, "
         "пирамиды, фото из интернета, дубли, оскорбления и спам.\n\n"
-        "<b>Обязательно:</b> реальные фото (1–10), название и описание, размер или память, "
+        "✅ Обязательно: реальные фото (1–10), название и описание, размер или память, "
         "цена, город, доставка, соответствие разделу.", _help_back_kb())
     await safe_answer(callback)
 
@@ -3093,7 +3069,7 @@ async def cb_help_rules(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "help_howto")
 async def cb_help_howto(callback: types.CallbackQuery):
     await safe_edit_or_caption(callback.message,
-        "❔ <b>Как выставить объявление</b>\n\n"
+        "❔ Как выставить объявление\n\n"
         "1. «✅ Опубликовать» → бесплатно (24 ч) / платно (7 дней) / пакетом.\n"
         "2. Продажа / Покупка / Обмен.\n"
         "3. Раздел → категория → подкатегория.\n"
@@ -3109,7 +3085,7 @@ async def cb_help_howto(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "help_reject")
 async def cb_help_reject(callback: types.CallbackQuery):
     await safe_edit_or_caption(callback.message,
-        "⚠️ <b>Отказ в публикации</b>\n\nЧастые причины: фото не соответствуют товару, "
+        "⚠️ Отказ в публикации\n\nЧастые причины: фото не соответствуют товару, "
         "неполное описание, запрещённый товар, неверный раздел.\n\n"
         f"Не согласны — напишите: {SUPPORT_CONTACT}.", _help_back_kb())
     await safe_answer(callback)
@@ -3118,9 +3094,9 @@ async def cb_help_reject(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "help_privacy")
 async def cb_help_privacy(callback: types.CallbackQuery):
     await safe_edit_or_caption(callback.message,
-        "🔐 <b>Ваши данные</b>\n\nБот хранит: Telegram ID, имя/юзернейм, тексты объявлений, "
+        "🔐 Ваши данные\n\nБот хранит: Telegram ID, имя/юзернейм, тексты объявлений, "
         "размеры, цену, город, идентификаторы платежей Stars.\n\n"
-        "Бот <b>не хранит</b> данные карт.\n\n"
+        "Бот 🔒 не хранит данные карт.\n\n"
         "Удалить всё: Профиль → «🗑 Удалить мои данные».", _help_back_kb())
     await safe_answer(callback)
 # ============================================================
@@ -3151,12 +3127,12 @@ async def cmd_stats(message: types.Message):
         ar = await cnt("SELECT COUNT(*) FROM listings WHERE status='ACTIVE' AND section='Искусство'")
         news = await cnt("SELECT COUNT(*) FROM news_drafts WHERE status='PUBLISHED'")
     await message.answer(
-        f"📊 <b>Статистика JustTrade</b>\n\n"
+        f"📊 Статистика JustTrade\n\n"
         f"👥 Пользователей: {users} (заблокировали: {blocked}, забанены: {banned})\n"
         f"📦 Всего объявлений: {total}\n🟢 Активных: {active}\n🕓 На модерации: {pending}\n"
         f"🔴 Проданных/снятых: {sold}\n🔥 В топе: {promoted}\n🔔 Подписок: {subs}\n"
         f"⭐️ Избранное: {favs}\n💳 Платежей: {pays}\n📰 Новостей: {news}\n\n"
-        f"<b>По разделам:</b>\n📱 {el} | 👕 {cl} | 🎨 {ar}", parse_mode="HTML")
+        f"📂 По разделам:\n📱 {el} | 👕 {cl} | 🎨 {ar}", parse_mode="HTML")
 
 
 @dp.message(Command("check_ads"))
@@ -3186,9 +3162,9 @@ async def cmd_dbinfo(message: types.Message):
         async with db.execute("PRAGMA integrity_check") as cur:
             integrity = (await cur.fetchone())[0]
     size = os.path.getsize(DB_PATH) // 1024 if os.path.exists(DB_PATH) else 0
-    await message.answer(f"Объявлений в базе: <b>{total}</b>\n"
-                         f"Размер файла: {size} КБ\n"
-                         f"Целостность: <b>{escape_html(integrity)}</b>", parse_mode="HTML")
+    await message.answer(f"📦 Объявлений в базе: {total}\n"
+                         f"💾 Размер файла: {size} КБ\n"
+                         f"🔎 Целостность: {escape_html(integrity)}", parse_mode="HTML")
 
 
 @dp.message(Command("users"))
@@ -3359,7 +3335,7 @@ async def cmd_broadcast(message: types.Message):
                 pass
     await audit(f"📢 Завершена: ✅{sent} ❌{failed} 🚫{blocked}")
     try:
-        await status.edit_text(f"📢 <b>Рассылка завершена</b>\n\n✅ {sent}\n❌ {failed}\n"
+        await status.edit_text(f"📢 Рассылка завершена\n\n✅ {sent}\n❌ {failed}\n"
                                f"🚫 {blocked}\n⏳ {floods}", parse_mode="HTML")
     except Exception:
         await message.answer(f"✅ {sent}\n❌ {failed}")
@@ -3388,12 +3364,12 @@ async def daily_report():
     try:
         await bot.send_message(
             ADMIN_ID,
-            f"📊 <b>Отчёт за {now.strftime('%d.%m.%Y')}</b>\n\n"
+            f"📊 Отчёт за {now.strftime('%d.%m.%Y')}\n\n"
             f"👥 Новых пользователей: {new_users}\n"
             f"📦 Новых объявлений: {new_ads} (одобрено {approved}, отклонено {rejected})\n"
             f"💳 Оплат: {pays_count} → {stars_sum}⭐️\n"
             f"📰 Новостей: {news_pub}\n🔥 В топе: {promoted}\n\n"
-            f"Всего объявлений в базе: {total_ads}", parse_mode="HTML")
+            f"📂 Всего объявлений в базе: {total_ads}", parse_mode="HTML")
     except Exception as e:
         log("daily_report:", e)
 
@@ -3435,7 +3411,6 @@ async def send_backup(target_chat: int, caption: str):
             caption += "\n🔐 Зашифровано (AES-GCM)"
         else:
             caption += "\n⚠️ Без шифрования. Задайте BACKUP_PASSWORD."
-
         await bot.send_document(target_chat, FSInputFile(send_path), caption=caption)
         tg_ok = await send_backup_to_telegram(send_path, caption + "\n📌 Хранилище бэкапов")
         if tg_ok:
@@ -3467,7 +3442,6 @@ async def cmd_backup(message: types.Message):
 
 @dp.message(Command("restore_now"))
 async def cmd_restore_now(message: types.Message):
-    """Принудительное восстановление из Telegram-хранилища."""
     if not await require_sudo(message):
         return
     if BACKUP_CHAT_ID is None:
@@ -3477,6 +3451,7 @@ async def cmd_restore_now(message: types.Message):
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT COUNT(*) FROM listings") as cur:
             before = (await cur.fetchone())[0]
+    os.makedirs(BACKUP_DIR, exist_ok=True)
     tmp = os.path.join(BACKUP_DIR, f"manual_{int(time.time())}.db")
     if not await restore_from_telegram(tmp):
         await status.edit_text("❌ Не удалось скачать бэкап. Проверьте /backup_status")
@@ -3503,7 +3478,7 @@ async def cmd_restore_now(message: types.Message):
     except Exception as e:
         await status.edit_text(f"❌ Ошибка: {escape_html(scrub(e))}")
         return
-    await audit(f"📥 Восстановление из Telegram: {before} → {incoming} объявлений")
+    await audit(f"📥 Восстановление из Telegram: {before} → {incoming}")
     await status.edit_text(f"✅ База восстановлена из канала.\n"
                            f"Было: {before} → стало: {incoming}\n\n"
                            f"Прежняя база сохранена: {safety}")
@@ -3542,7 +3517,6 @@ async def cmd_fix_tags(message: types.Message):
     await message.answer(f"✅ Готово.\nОбновлено: {ok}\nОшибок: {fail}")
 
 
-# ---------- ВОССТАНОВЛЕНИЕ ИЗ ФАЙЛОВ ----------
 _restore_locks: Dict[int, asyncio.Lock] = {}
 
 
@@ -3664,9 +3638,9 @@ async def restore_db(message: types.Message, state: FSMContext):
     await state.set_state(AdForm.waiting_for_restore_db)
     await state.update_data(restore_files=[])
     await message.answer(
-        "📥 <b>Восстановление базы</b>\n\n"
-        "<b>Способ 1:</b> «📥 Из канала-хранилища» — автоматически, если настроен BACKUP_CHAT_ID.\n\n"
-        f"<b>Способ 2:</b> пришлите файлы (.db / .dbenc), до {RESTORE_MAX_FILES} шт., "
+        "📥 Восстановление базы\n\n"
+        "1️⃣ Способ 1: «📥 Из канала-хранилища» — автоматически, если настроен BACKUP_CHAT_ID.\n\n"
+        f"2️⃣ Способ 2: пришлите файлы (.db / .dbenc), до {RESTORE_MAX_FILES} шт., "
         f"до {RESTORE_MAX_MB} МБ каждый → «✅ Готово».",
         reply_markup=restore_kb(), parse_mode="HTML")
 
@@ -3872,7 +3846,6 @@ async def restore_cancel(callback: types.CallbackQuery, state: FSMContext):
     await safe_answer(callback)
 
 
-# ---------- УБОРКА В ЧАТЕ ----------
 @dp.message(Command("chat_clean"))
 async def cmd_chat_clean(message: types.Message):
     if message.from_user.id != ADMIN_ID:
@@ -4043,7 +4016,7 @@ async def on_successful_payment(message: Message, state: FSMContext):
     if not verified_tx and not api_failed:
         await flag_suspicious("платёж не подтверждён")
         await bot.send_message(ADMIN_ID,
-                               f"🚨 <b>Поддельный платёж?</b>\nUser: <code>{user_id}</code>\n"
+                               f"🚨 Поддельный платёж?\nUser: <code>{user_id}</code>\n"
                                f"Charge: <code>{escape_html(charge_id)}</code>\n"
                                "Не найден у Telegram. Услуга НЕ выдана.", parse_mode="HTML")
         return
@@ -4345,9 +4318,9 @@ def news_caption(row, preview: bool = False) -> str:
     source = escape_html(row_get(row, "source", "источник"))
 
     def build(sm: str) -> str:
-        body = (f"{tags}\n\n{cfg.get('icon', '📰')} <b>{title}</b>\n\n{sm}\n\n"
+        body = (f"{tags}\n\n{cfg.get('icon', '📰')} {title}\n\n{sm}\n\n"
                 f"🔗 <a href=\"{escape_html(url)}\">Читать полностью — {source}</a>")
-        return (f"📰 <b>Черновик</b> · {cfg.get('name', '')}\n\n" + body) if preview else body
+        return (f"📰 Черновик · {cfg.get('name', '')}\n\n" + body) if preview else body
 
     body = build(summary)
     if tg_len(_strip_tags(body)) > MAX_CAPTION:
@@ -4596,8 +4569,8 @@ async def cb_news_edit(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(NewsEdit.waiting_text)
     await state.update_data(news_draft_id=draft_id)
     await callback.message.answer(
-        "✏️ <b>Правка текста</b>\n\n<b>первая строка</b> — заголовок\n"
-        "<b>остальные</b> — описание (до 300 симв.)\n\n"
+        "✏️ Правка текста\n\n▪️ первая строка — заголовок\n"
+        "▪️ остальные — описание (до 300 симв.)\n\n"
         "Хештеги, фото и ссылку бот подставит сам. Отмена: /cancel", parse_mode="HTML")
     await safe_answer(callback)
 
@@ -4645,7 +4618,7 @@ async def cmd_newsphoto(message: types.Message):
     if message.from_user.id != ADMIN_ID:
         return
     await message.answer(
-        "🖼 <b>Резервные фото по темам</b>\n\n"
+        "🖼 Резервные фото по темам\n\n"
         "Если у новости нет своей картинки — бот возьмёт одну из этих.\n"
         "Выберите область и пришлите фото.\n\n"
         "Используйте свои снимки или свободные лицензии.",
@@ -4723,7 +4696,7 @@ async def cmd_news(message: types.Message):
     status = await message.answer("📰 Собираю новости…")
     report = await news_run()
     try:
-        await status.edit_text("📰 <b>Сбор завершён</b>\n\n" + escape_html(report), parse_mode="HTML")
+        await status.edit_text("📰 Сбор завершён\n\n" + escape_html(report), parse_mode="HTML")
     except Exception:
         await message.answer(report)
 
@@ -4770,7 +4743,7 @@ async def cmd_news_check(message: types.Message):
     lines.append("\n🖼 Резервные фото: " + ", ".join(
         f"{c['name']} — {photos.get(t, 0)}" for t, c in NEWS_TOPICS.items()))
     try:
-        await status.edit_text("🔎 <b>Проверка лент</b>\n\n" + escape_html("\n".join(lines)),
+        await status.edit_text("🔎 Проверка лент\n\n" + escape_html("\n".join(lines)),
                                parse_mode="HTML")
     except Exception:
         await message.answer("\n".join(lines))
@@ -4789,7 +4762,7 @@ async def cmd_news_stats(message: types.Message):
         rej = await cnt("SELECT COUNT(*) FROM news_drafts WHERE status='REJECTED'")
         seen = await cnt("SELECT COUNT(*) FROM news_seen")
     await message.answer(
-        f"📰 <b>Новости</b>\n\nКанал: {NEWS_CHANNEL}\n"
+        f"📰 Новости\n\nКанал: {NEWS_CHANNEL}\n"
         f"Автосбор: {'🟢 вкл' if await news_enabled() else '🔴 выкл'}\n"
         f"Интервал: {NEWS_INTERVAL // 60} мин\n\n"
         f"🕓 Ждут решения: {pend}\n✅ Опубликовано: {pub}\n❌ Отклонено: {rej}\n"
@@ -4847,7 +4820,6 @@ async def cmd_news_reset(message: types.Message):
     await message.answer(f"♻️ Сброшено: {n}\nТеперь /news")
 
 
-# ================== RSS ==================
 def _news_clean_html(raw: str) -> str:
     if not raw:
         return ""
@@ -4931,7 +4903,6 @@ def _news_parse(xml_bytes: bytes, feed_url: str) -> list:
     return items
 
 
-# ================== ФОНОВЫЕ ЗАДАЧИ ==================
 async def expire_loop():
     while True:
         try:
@@ -4996,7 +4967,6 @@ async def unpin_loop():
 
 
 async def backup_loop():
-    """Каждые 30 минут — бэкап в канал-хранилище (без спама в личку)."""
     await asyncio.sleep(120)
     while True:
         try:
@@ -5021,7 +4991,7 @@ async def backup_loop():
                     _cleanup_backups()
         except Exception as e:
             log("backup_loop:", e)
-        await asyncio.sleep(1800)
+        await asyncio.sleep(BACKUP_INTERVAL)
 
 
 async def watchdog_loop():
@@ -5033,7 +5003,7 @@ async def watchdog_loop():
                     res = (await cur.fetchone())[0]
             if res != "ok":
                 await bot.send_message(ADMIN_ID,
-                                       f"🚨 <b>База повреждена!</b>\n<code>{escape_html(res)}</code>\n\n"
+                                       f"🚨 База повреждена!\n<code>{escape_html(res)}</code>\n\n"
                                        "Выполните /sudo PIN → /restore_now", parse_mode="HTML")
             base_url = _env("RENDER_EXTERNAL_URL")
             if not base_url:
@@ -5043,7 +5013,7 @@ async def watchdog_loop():
             if info.url != want:
                 await bot.set_webhook(want, secret_token=WEBHOOK_SECRET)
                 await bot.send_message(ADMIN_ID,
-                                       "🚨 <b>Вебхук был изменён!</b>\nВосстановлен. "
+                                       "🚨 Вебхук был изменён!\nВосстановлен. "
                                        "Если это не вы — смените токен в BotFather.",
                                        parse_mode="HTML")
                 await audit("🚨 Вебхук восстановлен")
@@ -5069,7 +5039,6 @@ async def daily_report_loop():
         await asyncio.sleep(60)
 
 
-# ================== МЕНЮ КОМАНД ==================
 async def setup_bot_commands():
     user_commands = [
         BotCommand(command="start", description="🏡 Запустить / Главное меню"),
@@ -5127,7 +5096,6 @@ async def setup_bot_commands():
             log(f"set_my_commands {type(scope).__name__}:", e)
 
 
-# ================== FALLBACK (последними!) ==================
 @dp.message(~F.text, F.chat.type == ChatType.PRIVATE)
 async def handle_non_text(message: types.Message, state: FSMContext):
     if (message.successful_payment or message.pinned_message
@@ -5157,7 +5125,6 @@ async def fallback_text(message: types.Message):
     await message.answer("Я не понял 🙂\nМеню: /menu", reply_markup=bottom_menu())
 
 
-# ================== ЗАПУСК ==================
 @web.middleware
 async def webhook_guard(request, handler):
     if request.path != "/webhook":
@@ -5175,7 +5142,7 @@ async def webhook_guard(request, handler):
             log(f"webhook: IP {ip} забанен")
             try:
                 await bot.send_message(ADMIN_ID,
-                                       f"🚨 <b>Атака на вебхук</b>\nIP: <code>{escape_html(ip)}</code>\n"
+                                       f"🚨 Атака на вебхук\nIP: <code>{escape_html(ip)}</code>\n"
                                        f"{count} неверных секретов. Бан {WEBHOOK_BAN_SECONDS//60} мин.",
                                        parse_mode="HTML")
             except Exception:
@@ -5223,7 +5190,7 @@ async def on_startup(bot: Bot):
                 async with db.execute("SELECT COUNT(*) FROM listings") as cur:
                     cnt = (await cur.fetchone())[0]
             await bot.send_message(ADMIN_ID,
-                                   f"♻️ <b>База восстановлена автоматически</b>\n\n"
+                                   f"♻️ База восстановлена автоматически\n\n"
                                    f"Объявлений: {cnt}\nИсточник: Telegram-хранилище",
                                    parse_mode="HTML")
         except Exception:
