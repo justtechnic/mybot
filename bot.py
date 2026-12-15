@@ -1,5 +1,5 @@
 # ============================================================
-#  JustTrade — bot.py  (финальная версия)
+#  JustTrade — bot.py  (Telegram-хранилище бэкапов)
 #  ЧАСТЬ 1/5. Склейте части 1 → 2 → 3 → 4 → 5 в один файл bot.py
 # ============================================================
 import os
@@ -68,6 +68,11 @@ ADMIN_PIN = _env("ADMIN_PIN")
 BACKUP_PASSWORD = _env("BACKUP_PASSWORD")
 _audit_raw = _env("AUDIT_CHAT_ID")
 AUDIT_CHAT_ID = int(_audit_raw) if re.fullmatch(r"-?\d{5,20}", _audit_raw or "") else None
+
+# ---------- Telegram-хранилище бэкапов ----------
+_backup_raw = _env("BACKUP_CHAT_ID")
+BACKUP_CHAT_ID = int(_backup_raw) if re.fullmatch(r"-?\d{5,20}", _backup_raw or "") else None
+BACKUP_KEEP_LOCAL = 12
 
 if not TOKEN:
     raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
@@ -141,6 +146,12 @@ LIMIT_MODEL, LIMIT_SIZE, LIMIT_DESCRIPTION = 200, 30, 700
 LIMIT_CITY, LIMIT_KEYWORD, MAX_SUBSCRIPTIONS = 100, 50, 20
 RESTORE_MAX_FILES, RESTORE_MAX_MB = 10, 20
 SUDO_TTL = 300
+
+PACKAGES = {
+    3: {"price": 60, "discount": 15},
+    5: {"price": 90, "discount": 28},
+    10: {"price": 150, "discount": 40},
+}
 
 MENU_MAIN, MENU_PROFILE, MENU_LOTS = "🏡 Главное меню", "🥷🏻 Профиль", "📚 Мои лоты"
 MENU_BUTTONS = {MENU_MAIN, MENU_PROFILE, MENU_LOTS}
@@ -221,7 +232,7 @@ TOPIC_IMAGE_KEYWORDS = {
     "world": ["наука", "космос", "природа"],
 }
 
-# ---------- усиленная защита ----------
+# ---------- защита ----------
 PIN_FAILS: Dict[int, list] = {}
 PIN_MAX_FAILS = 3
 PIN_LOCK_SECONDS = 900
@@ -256,6 +267,7 @@ class AdForm(StatesGroup):
     preview = State()
     waiting_for_restore_db = State()
     waiting_for_subscription_keyword = State()
+    searching = State()
 
 
 class NewsEdit(StatesGroup):
@@ -329,7 +341,7 @@ async def flag_suspicious(kind: str):
             pass
 
 
-# ================== ШИФРОВАНИЕ БЭКАПОВ ==================
+# ================== ШИФРОВАНИЕ ==================
 def _derive_key(password: str, salt: bytes) -> bytes:
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000, 32)
 
@@ -362,6 +374,85 @@ async def make_snapshot() -> str:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(f"VACUUM INTO '{path}'")
     return path
+
+
+# ================== TELEGRAM-ХРАНИЛИЩЕ ==================
+async def send_backup_to_telegram(local_path: str, caption: str) -> bool:
+    """Отправляет бэкап в канал и закрепляет. Закрепление = указатель на последний бэкап."""
+    if BACKUP_CHAT_ID is None:
+        log("BACKUP_CHAT_ID не задан — хранилище отключено")
+        return False
+    try:
+        msg = await bot.send_document(
+            BACKUP_CHAT_ID,
+            FSInputFile(local_path),
+            caption=caption,
+            disable_notification=True)
+        try:
+            await bot.pin_chat_message(BACKUP_CHAT_ID, msg.message_id,
+                                       disable_notification=True)
+        except Exception as e:
+            log("pin backup failed (нужно право закрепления):", e)
+        log(f"✅ Бэкап в Telegram: message_id={msg.message_id}")
+        return True
+    except Exception as e:
+        log("❌ Отправка бэкапа в канал:", e)
+        return False
+
+
+async def restore_from_telegram(local_path: str) -> bool:
+    """Читает закреплённое сообщение канала, скачивает базу."""
+    if BACKUP_CHAT_ID is None:
+        log("BACKUP_CHAT_ID не задан — автовосстановление недоступно")
+        return False
+    tmp = None
+    try:
+        chat = await bot.get_chat(BACKUP_CHAT_ID)
+        pinned = getattr(chat, "pinned_message", None)
+        if not pinned:
+            log("В канале нет закреплённого бэкапа")
+            return False
+        doc = getattr(pinned, "document", None)
+        if not doc:
+            log("В закреплённом сообщении нет документа")
+            return False
+        name = (doc.file_name or "").lower()
+        is_enc = name.endswith(".dbenc")
+        if not (is_enc or name.endswith((".db", ".db3", ".sqlite", ".sqlite3"))):
+            log(f"Закреплён не файл базы: {name}")
+            return False
+
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        tmp = os.path.join(BACKUP_DIR, f"tg_restore_{int(time.time())}" +
+                           (".dbenc" if is_enc else ".db"))
+        tg_file = await bot.get_file(doc.file_id)
+        await bot.download_file(tg_file.file_path, tmp)
+
+        if is_enc:
+            if not (CRYPTO_OK and BACKUP_PASSWORD):
+                log("Бэкап зашифрован, но нет BACKUP_PASSWORD/cryptography")
+                return False
+            decrypt_file(tmp, local_path, BACKUP_PASSWORD)
+            os.remove(tmp)
+            tmp = None
+        else:
+            shutil.move(tmp, local_path)
+            tmp = None
+
+        with open(local_path, "rb") as f:
+            if f.read(16) != b"SQLite format 3\x00":
+                raise ValueError("скачанный файл не SQLite")
+        log(f"✅ База восстановлена из Telegram (message_id={pinned.message_id})")
+        return True
+    except Exception as e:
+        log("❌ Восстановление из Telegram:", e)
+        for p in (tmp, local_path):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+        return False
 
 
 # ================== ХЕЛПЕРЫ ==================
@@ -462,6 +553,16 @@ async def is_verified(user_id: int) -> bool:
     try:
         async with aiosqlite.connect(DB_PATH) as db:
             async with db.execute("SELECT verified FROM users WHERE user_id=?", (user_id,)) as cur:
+                row = await cur.fetchone()
+        return bool(row[0]) if row else False
+    except Exception:
+        return False
+
+
+async def is_banned(user_id: int) -> bool:
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute("SELECT banned FROM users WHERE user_id=?", (user_id,)) as cur:
                 row = await cur.fetchone()
         return bool(row[0]) if row else False
     except Exception:
@@ -633,6 +734,18 @@ async def safe_append_and_edit(message: types.Message, suffix: str):
         pass
 
 
+async def safe_answer(callback: types.CallbackQuery, text: str = None,
+                      show_alert: bool = False) -> None:
+    try:
+        await callback.answer(text, show_alert=show_alert)
+    except Exception as e:
+        msg = str(e).lower()
+        if ("query is too old" in msg or "timeout" in msg
+                or "query id is invalid" in msg or "query_expired" in msg):
+            return
+        log("callback.answer failed:", e)
+
+
 # ================== БД ==================
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
@@ -650,7 +763,9 @@ async def init_db():
         await db.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY, first_seen TIMESTAMP,
-                verified INTEGER DEFAULT 0, blocked INTEGER DEFAULT 0
+                verified INTEGER DEFAULT 0, blocked INTEGER DEFAULT 0,
+                banned INTEGER DEFAULT 0, ban_reason TEXT,
+                post_balance INTEGER DEFAULT 0, referrer_id INTEGER
             )""")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS subscriptions (
@@ -662,6 +777,11 @@ async def init_db():
                 charge_id TEXT PRIMARY KEY, user_id INTEGER, payload TEXT,
                 amount INTEGER, created_at TIMESTAMP
             )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS favorites (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL, listing_id INTEGER NOT NULL,
+            created_at TIMESTAMP, UNIQUE(user_id, listing_id)
+        )""")
         await db.execute("""CREATE TABLE IF NOT EXISTS news_seen(
             guid TEXT PRIMARY KEY, topic TEXT, created_at TIMESTAMP)""")
         await db.execute("""
@@ -698,7 +818,9 @@ async def init_db():
 
         async with db.execute("PRAGMA table_info(users)") as cur:
             ucols = {r[1] for r in await cur.fetchall()}
-        for col, ctype in (("verified", "INTEGER DEFAULT 0"), ("blocked", "INTEGER DEFAULT 0")):
+        for col, ctype in (("verified", "INTEGER DEFAULT 0"), ("blocked", "INTEGER DEFAULT 0"),
+                           ("banned", "INTEGER DEFAULT 0"), ("ban_reason", "TEXT"),
+                           ("post_balance", "INTEGER DEFAULT 0"), ("referrer_id", "INTEGER")):
             if col not in ucols:
                 try:
                     await db.execute(f"ALTER TABLE users ADD COLUMN {col} {ctype}")
@@ -708,6 +830,7 @@ async def init_db():
 
         await db.execute("CREATE INDEX IF NOT EXISTS idx_listings_user ON listings(user_id, status)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_subs_user ON subscriptions(user_id)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_favorites_user ON favorites(user_id)")
         await db.commit()
     log("init_db finished")
 
@@ -730,7 +853,6 @@ async def save_listing(user_id, data, status="PENDING_MODERATION", is_trial=Fals
         ))
         await db.commit()
         return cur.lastrowid
-
 # ============================================================
 #  ЧАСТЬ 2/5
 # ============================================================
@@ -745,6 +867,8 @@ def bottom_menu():
 def main_menu_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="✅ Опубликовать", callback_data="publish")],
+        [InlineKeyboardButton(text="🔍 Поиск", callback_data="search_menu")],
+        [InlineKeyboardButton(text="⭐️ Избранное", callback_data="favorites_menu")],
         [InlineKeyboardButton(text="📚 Мои товары", callback_data="my_ads")],
         [InlineKeyboardButton(text="🔔 Подписки", callback_data="subs_menu")],
         [InlineKeyboardButton(text="🥷🏻 Профиль", callback_data="profile")],
@@ -760,8 +884,20 @@ def publish_type_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🌱 Бесплатно", callback_data="pub_free")],
         [InlineKeyboardButton(text="💳 Платно", callback_data="pub_paid")],
+        [InlineKeyboardButton(text="📦 Пакет объявлений", callback_data="pub_package")],
         [InlineKeyboardButton(text="🏡 В главное меню", callback_data="main_menu")],
     ])
+
+
+def package_kb():
+    kb = []
+    for count, info in PACKAGES.items():
+        kb.append([InlineKeyboardButton(
+            text=f"{count} постов — {info['price']}⭐️ (−{info['discount']}%)",
+            callback_data=f"pkg_{count}")])
+    kb.append([InlineKeyboardButton(text="↩️ Назад", callback_data="publish")])
+    kb.append([InlineKeyboardButton(text="🏡 В главное меню", callback_data="main_menu")])
+    return InlineKeyboardMarkup(inline_keyboard=kb)
 
 
 def ad_type_kb():
@@ -859,6 +995,24 @@ def help_menu_kb(with_back=True):
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
 
+def search_menu_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔍 По названию", callback_data="search_name")],
+        [InlineKeyboardButton(text="📱 По разделу", callback_data="search_section")],
+        [InlineKeyboardButton(text="🌇 По городу", callback_data="search_city")],
+        [InlineKeyboardButton(text="💸 По цене", callback_data="search_price")],
+        [InlineKeyboardButton(text="🔥 Все актуальные", callback_data="search_all")],
+        [InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")],
+    ])
+
+
+def favorites_menu_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📋 Мои избранные", callback_data="fav_list")],
+        [InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")],
+    ])
+
+
 PROMOTE_TEXT = ("🚀 <b>Поднятие объявления в топ</b>\n\n"
                 "Объявление будет закреплено в своём канале на 7 дней с пометкой 🔥 ТОП.\n\n"
                 "Выберите способ оплаты:")
@@ -935,12 +1089,28 @@ class PrivateOnlyMiddleware(BaseMiddleware):
         return await handler(event, data)
 
 
+class BanCheckMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        user = getattr(event, "from_user", None)
+        if user and user.id != ADMIN_ID and await is_banned(user.id):
+            if isinstance(event, types.CallbackQuery):
+                await safe_answer(event, "⛔ Доступ заблокирован.", show_alert=True)
+            elif isinstance(event, types.Message):
+                try:
+                    await event.answer("⛔ Ваш аккаунт заблокирован администратором.")
+                except Exception:
+                    pass
+            return None
+        return await handler(event, data)
+
+
 CALLBACK_ALLOWED_PREFIXES = (
-    "publish", "pub_free", "pub_paid", "free_continue", "main_menu", "my_ads", "profile",
-    "help", "subs_menu", "sub_add", "sub_list", "sub_del_", "adtype_", "sec_", "cat_",
-    "subcat_", "size_", "del_", "back_to_", "photos_done", "reset_ad", "send_moderation",
-    "approve_", "reject_", "lot_", "remove_", "renew_", "promote_", "pay_", "donatepay_done",
-    "verify_", "dp_", "forget_", "restore_", "news_", "nph_", "nphdel_",
+    "publish", "pub_free", "pub_paid", "pub_package", "pkg_", "free_continue",
+    "main_menu", "my_ads", "profile", "help", "subs_menu", "sub_add", "sub_list", "sub_del_",
+    "adtype_", "sec_", "cat_", "subcat_", "size_", "del_", "back_to_", "photos_done",
+    "reset_ad", "send_moderation", "approve_", "reject_", "lot_", "remove_", "renew_",
+    "promote_", "pay_", "donatepay_done", "verify_", "dp_", "forget_", "restore_",
+    "news_", "nph_", "nphdel_", "search_", "srchsec_", "fav_", "save_", "unsave_",
 )
 
 
@@ -950,10 +1120,7 @@ class CallbackGuardMiddleware(BaseMiddleware):
             payload = event.data or ""
             if not payload or len(payload) > 64 or not payload.startswith(CALLBACK_ALLOWED_PREFIXES):
                 log("callback отброшен:", payload[:40])
-                try:
-                    await event.answer()
-                except Exception:
-                    pass
+                await safe_answer(event)
                 return None
         return await handler(event, data)
 
@@ -965,10 +1132,7 @@ class PanicMiddleware(BaseMiddleware):
             if user and user.id == ADMIN_ID:
                 return await handler(event, data)
             if isinstance(event, types.CallbackQuery):
-                try:
-                    await event.answer("🛠 Технические работы. Попробуйте позже.", show_alert=True)
-                except Exception:
-                    pass
+                await safe_answer(event, "🛠 Технические работы. Попробуйте позже.", show_alert=True)
             elif isinstance(event, types.Message):
                 try:
                     await event.answer("🛠 Бот на техническом обслуживании. Попробуйте позже.")
@@ -992,10 +1156,7 @@ class RateLimitMiddleware(BaseMiddleware):
             if tokens < 1:
                 self.buckets[user.id] = [tokens, now]
                 if isinstance(event, types.CallbackQuery):
-                    try:
-                        await event.answer()
-                    except Exception:
-                        pass
+                    await safe_answer(event)
                 return None
             self.buckets[user.id] = [tokens - 1, now]
             if len(self.buckets) > 5000:
@@ -1015,10 +1176,7 @@ class AntiSpamMiddleware(BaseMiddleware):
             key = (event.from_user.id, event.data)
             now = time.time()
             if now - self.last_press.get(key, 0) < self.cooldown:
-                try:
-                    await event.answer()
-                except Exception:
-                    pass
+                await safe_answer(event)
                 return None
             self.last_press[key] = now
             if len(self.last_press) > 1000:
@@ -1034,6 +1192,11 @@ class AdminErrorMiddleware(BaseMiddleware):
         try:
             return await handler(event, data)
         except Exception as e:
+            msg = str(e).lower()
+            if ("query is too old" in msg or "query id is invalid" in msg
+                    or "query_expired" in msg):
+                log("stale callback ignored:", e)
+                return
             tb = scrub(traceback.format_exc())[-1500:]
             key = f"{type(e).__name__}:{str(e)[:120]}"
             now = time.time()
@@ -1116,6 +1279,7 @@ async def cmd_security(message: types.Message):
     if message.from_user.id != ADMIN_ID:
         return
     fails, _ = PIN_FAILS.get(ADMIN_ID, [0, 0])
+    tg_backup = "✅" if BACKUP_CHAT_ID else "❌"
     await message.answer(
         "🔐 <b>Состояние защиты</b>\n\n"
         f"Вебхук-секрет: ✅ задан ({len(WEBHOOK_SECRET)} симв.)\n"
@@ -1128,6 +1292,7 @@ async def cmd_security(message: types.Message):
         f"Фильтр callback: ✅ включён\n"
         f"Аудит-канал: {'✅ ' + str(AUDIT_CHAT_ID) if AUDIT_CHAT_ID else '❌ не задан'}\n"
         f"Шифрование бэкапов: {'✅ включено' if (BACKUP_PASSWORD and CRYPTO_OK) else '❌ выключено'}\n"
+        f"Telegram-хранилище: {tg_backup} {BACKUP_CHAT_ID or '(BACKUP_CHAT_ID не задан)'}\n"
         "Проверка платежей у Telegram: ✅ включена\n"
         f"Авто-закрытие: {SUSPICIOUS_LIMIT} событий за {SUSPICIOUS_WINDOW // 60} мин\n"
         "Лимит сообщений: ✅ 0.7/сек, всплеск 6\n"
@@ -1135,14 +1300,84 @@ async def cmd_security(message: types.Message):
         parse_mode="HTML")
 
 
+@dp.message(Command("chatid"))
+async def cmd_chatid(message: types.Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) > 1:
+        try:
+            chat = await bot.get_chat(parts[1].strip())
+            await message.answer(
+                f"{escape_html(chat.title or '')}\n"
+                f"id: <code>{chat.id}</code>\nтип: {chat.type}", parse_mode="HTML")
+        except Exception as e:
+            await message.answer(f"❌ {escape_html(scrub(e))}", parse_mode="HTML")
+        return
+    src = message.reply_to_message or message
+    origin = getattr(src, "forward_origin", None)
+    fwd = getattr(origin, "chat", None) or getattr(src, "forward_from_chat", None)
+    if fwd:
+        await message.answer(f"{escape_html(fwd.title or '')}\nid: <code>{fwd.id}</code>",
+                             parse_mode="HTML")
+        return
+    await message.answer(
+        "Как узнать ID канала:\n"
+        "• <code>/chatid @username</code> — если у канала есть юзернейм\n"
+        "• перешлите пост из канала сюда и отправьте /chatid ответом на него\n\n"
+        f"Текущий чат: <code>{message.chat.id}</code>", parse_mode="HTML")
+
+
+@dp.message(Command("backup_status"))
+async def cmd_backup_status(message: types.Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    if BACKUP_CHAT_ID is None:
+        await message.answer(
+            "❌ <b>Telegram-хранилище не настроено</b>\n\n"
+            "1. Создайте приватный канал\n"
+            "2. Добавьте бота админом (отправка + закрепление)\n"
+            "3. Узнайте ID: /chatid @username\n"
+            "4. Пропишите в Render: <code>BACKUP_CHAT_ID=-100...</code>", parse_mode="HTML")
+        return
+    try:
+        chat = await bot.get_chat(BACKUP_CHAT_ID)
+        pinned = getattr(chat, "pinned_message", None)
+        doc = getattr(pinned, "document", None) if pinned else None
+        info = (f"Канал: {escape_html(chat.title or '—')}\n"
+                f"ID: <code>{chat.id}</code>\n\n")
+        if doc:
+            info += (f"📌 Закреплённый бэкап:\n"
+                     f"• файл: <code>{escape_html(doc.file_name or '—')}</code>\n"
+                     f"• размер: {(doc.file_size or 0)//1024} КБ\n"
+                     f"• дата: {(pinned.date.strftime('%d.%m.%Y %H:%M') if pinned.date else '—')}\n\n"
+                     f"✅ Автовосстановление готово")
+        else:
+            info += "⚠️ Закреплённого бэкапа нет.\nВыполните /sudo PIN → /backup"
+        await message.answer(info, parse_mode="HTML")
+    except Exception as e:
+        await message.answer(f"❌ Канал недоступен: <code>{escape_html(scrub(e))}</code>\n\n"
+                             "Проверьте, что бот — админ канала.", parse_mode="HTML")
+
+
 # ================== КОМАНДЫ ПОЛЬЗОВАТЕЛЯ ==================
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
     await state.clear()
+    args = (message.text or "").split(maxsplit=1)
+    referrer = None
+    if len(args) > 1 and args[1].startswith("ref_"):
+        try:
+            referrer = int(args[1].split("_")[1])
+        except (IndexError, ValueError):
+            pass
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("INSERT OR IGNORE INTO users (user_id, first_seen) VALUES (?, ?)",
                          (message.from_user.id, datetime.now().isoformat()))
         await db.execute("UPDATE users SET blocked = 0 WHERE user_id = ?", (message.from_user.id,))
+        if referrer and referrer != message.from_user.id:
+            await db.execute("UPDATE users SET referrer_id = ? WHERE user_id = ? AND referrer_id IS NULL",
+                             (referrer, message.from_user.id))
         await db.commit()
     await message.answer("Добро пожаловать в JustTrade!", reply_markup=bottom_menu())
     await show_main_menu(message)
@@ -1155,10 +1390,14 @@ async def show_main_menu(message: types.Message, user_id: int = None, first_name
         async with db.execute("SELECT COUNT(*) FROM listings WHERE user_id=? AND status='ACTIVE'",
                               (uid,)) as cur:
             count = (await cur.fetchone())[0]
+        async with db.execute("SELECT post_balance FROM users WHERE user_id=?", (uid,)) as cur:
+            row = await cur.fetchone()
+            balance = row[0] if row else 0
+    balance_text = f"\n📦 Баланс постов: {balance}" if balance > 0 else ""
     await message.answer(
         f"Добрый день, {name}!\n\n"
         f"JustTrade — электроника, одежда и искусство в одном месте;)\n\n"
-        f"Ваши объявления: {count}", reply_markup=main_menu_kb())
+        f"Ваши объявления: {count}{balance_text}", reply_markup=main_menu_kb())
 
 
 @dp.message(Command("cancel"))
@@ -1223,26 +1462,32 @@ async def cb_main(callback: types.CallbackQuery, state: FSMContext):
     except Exception:
         pass
     await show_main_menu(callback.message, callback.from_user.id, callback.from_user.first_name)
-    await callback.answer()
+    await safe_answer(callback)
 
 
 async def build_profile_text(user_id: int, first_name: str, username: str) -> str:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        async with db.execute("SELECT first_seen, verified FROM users WHERE user_id=?", (user_id,)) as cur:
+        async with db.execute("SELECT first_seen, verified, post_balance FROM users WHERE user_id=?",
+                              (user_id,)) as cur:
             u = await cur.fetchone()
         first_seen = (row_get(u, "first_seen", "") or "")[:10] or "—"
         verified = row_get(u, "verified", 0)
+        balance = row_get(u, "post_balance", 0)
         async with db.execute("SELECT COUNT(*) FROM listings WHERE user_id=? AND status='ACTIVE'",
                               (user_id,)) as cur:
             active = (await cur.fetchone())[0]
         async with db.execute("SELECT COUNT(*) FROM listings WHERE user_id=? AND status='SOLD'",
                               (user_id,)) as cur:
             sold = (await cur.fetchone())[0]
+        async with db.execute("SELECT COUNT(*) FROM listings WHERE user_id=?", (user_id,)) as cur:
+            total = (await cur.fetchone())[0]
         async with db.execute(
             "SELECT model, section, channel, message_id FROM listings "
             "WHERE user_id=? AND status='ACTIVE' ORDER BY id DESC LIMIT 30", (user_id,)) as cur:
             ads = await cur.fetchall()
+        async with db.execute("SELECT COUNT(*) FROM favorites WHERE user_id=?", (user_id,)) as cur:
+            fav_count = (await cur.fetchone())[0]
     lines = ""
     for ad in ads:
         icon = section_icon(get_section(ad))
@@ -1252,10 +1497,12 @@ async def build_profile_text(user_id: int, first_name: str, username: str) -> st
             lines += f'{icon} <a href="https://t.me/{str(ch).lstrip("@")}/{mid}">{name}</a>\n'
         else:
             lines += f"{icon} {name}\n"
+    balance_text = f"\n📦 Баланс постов: {balance}" if balance > 0 else ""
+    fav_text = f"\n⭐️ В избранном: {fav_count}" if fav_count > 0 else ""
     return (f"👤 {escape_html(first_name)}{' ✅' if verified else ''}\n"
             f"Профиль в JustTrade создан {first_seen}\n"
-            f"Объявления: {active} актуально\nПродано: {sold}\n"
-            f"Телеграмм: {f'@{username}' if username else 'нет'}\n\n"
+            f"Объявления: {active} актуально\nПродано: {sold}\nВсего выставлено: {total}\n"
+            f"Телеграмм: {f'@{username}' if username else 'нет'}{balance_text}{fav_text}\n\n"
             f"Сейчас в каналах:\n{lines or 'нет активных объявлений'}")
 
 
@@ -1264,6 +1511,7 @@ async def _send_profile(target_message: types.Message, user):
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="✅ Опубликовать", callback_data="publish")],
         [InlineKeyboardButton(text="📚 Мои лоты", callback_data="my_ads")],
+        [InlineKeyboardButton(text="⭐️ Избранное", callback_data="favorites_menu")],
         [InlineKeyboardButton(text="🛡 Верификация (25 ⭐️)", callback_data="verify_start")],
         [InlineKeyboardButton(text="🗑 Удалить мои данные", callback_data="forget_ask")],
         [InlineKeyboardButton(text="🏡 В главное меню", callback_data="main_menu")],
@@ -1274,7 +1522,7 @@ async def _send_profile(target_message: types.Message, user):
 @dp.callback_query(F.data == "profile")
 async def cb_profile(callback: types.CallbackQuery):
     await _send_profile(callback.message, callback.from_user)
-    await callback.answer()
+    await safe_answer(callback)
 
 
 async def _send_my_ads(target_message: types.Message, user_id: int):
@@ -1284,8 +1532,13 @@ async def _send_my_ads(target_message: types.Message, user_id: int):
             "SELECT * FROM listings WHERE user_id=? AND status='ACTIVE' ORDER BY id DESC LIMIT 20",
             (user_id,)) as cur:
             ads = await cur.fetchall()
+        async with db.execute("SELECT post_balance FROM users WHERE user_id=?", (user_id,)) as cur:
+            row = await cur.fetchone()
+            balance = row[0] if row else 0
+    balance_text = f"\n\n📦 Баланс постов: {balance}" if balance > 0 else ""
     if not ads:
-        await target_message.answer("У вас нет активных объявлений.", reply_markup=main_menu_kb())
+        await target_message.answer(f"У вас нет активных объявлений.{balance_text}",
+                                    reply_markup=main_menu_kb())
         return
     lines = "\n".join(f"{section_icon(get_section(a))} {row_get(a,'model','—')} — "
                       f"{row_get(a,'price','—')} руб." for a in ads)
@@ -1297,9 +1550,9 @@ async def _send_my_ads(target_message: types.Message, user_id: int):
         if not bool(row_get(ad, "is_promoted", 0)):
             kb.append([InlineKeyboardButton(text=f"🚀 Поднять в топ #{ad['id']} (25 ⭐️)",
                                             callback_data=f"promote_lot_{ad['id']}")])
-    kb.append([InlineKeyboardButton(text="🏡 В главное меню", callback_data="main_menu")])
+    kb.append([InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")])
     await target_message.answer(
-        f"📃 Мои объявления\n{len(ads)} в каналах\n\n{lines}\n\n"
+        f"📃 Мои объявления\n{len(ads)} в каналах\n\n{lines}{balance_text}\n\n"
         "Нажми на объявление ниже — там все функции.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
 
@@ -1307,8 +1560,216 @@ async def _send_my_ads(target_message: types.Message, user_id: int):
 @dp.callback_query(F.data == "my_ads")
 async def cb_my_ads(callback: types.CallbackQuery):
     await _send_my_ads(callback.message, callback.from_user.id)
-    await callback.answer()
+    await safe_answer(callback)
 
+
+# ================== ПОИСК ==================
+@dp.callback_query(F.data == "search_menu")
+async def cb_search_menu(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await safe_edit_or_caption(callback.message,
+                               "🔍 <b>Поиск объявлений</b>\n\nВыберите тип поиска:",
+                               search_menu_kb())
+    await safe_answer(callback)
+
+
+@dp.callback_query(F.data == "search_name")
+async def cb_search_name(callback: types.CallbackQuery, state: FSMContext):
+    await state.set_state(AdForm.searching)
+    await state.update_data(search_type="name")
+    await safe_edit_or_caption(callback.message,
+                               "🔍 Введите название товара (например, «iPhone 13»):",
+                               step_kb("search_menu"))
+    await safe_answer(callback)
+
+
+@dp.callback_query(F.data == "search_section")
+async def cb_search_section(callback: types.CallbackQuery, state: FSMContext):
+    await state.set_state(AdForm.searching)
+    await state.update_data(search_type="section")
+    kb = [[InlineKeyboardButton(text=l, callback_data=f"srchsec_{c}")]
+          for c, l in SECTION_BUTTONS]
+    kb.append([InlineKeyboardButton(text="↩️ Назад", callback_data="search_menu")])
+    await safe_edit_or_caption(callback.message, "📱 Выберите раздел:",
+                               InlineKeyboardMarkup(inline_keyboard=kb))
+    await safe_answer(callback)
+
+
+@dp.callback_query(F.data.startswith("srchsec_"), AdForm.searching)
+async def cb_search_section_pick(callback: types.CallbackQuery, state: FSMContext):
+    section = SECTION_CODES.get(callback.data.split("_", 1)[1])
+    if not section:
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
+        return
+    await _run_search(callback.message, "section", section)
+    await state.clear()
+    await safe_answer(callback)
+
+
+@dp.callback_query(F.data == "search_city")
+async def cb_search_city(callback: types.CallbackQuery, state: FSMContext):
+    await state.set_state(AdForm.searching)
+    await state.update_data(search_type="city")
+    await safe_edit_or_caption(callback.message, "🌇 Введите город (например, «Москва»):",
+                               step_kb("search_menu"))
+    await safe_answer(callback)
+
+
+@dp.callback_query(F.data == "search_price")
+async def cb_search_price(callback: types.CallbackQuery, state: FSMContext):
+    await state.set_state(AdForm.searching)
+    await state.update_data(search_type="price")
+    await safe_edit_or_caption(callback.message,
+                               "💸 Введите максимальную цену (например, «50000»):",
+                               step_kb("search_menu"))
+    await safe_answer(callback)
+
+
+@dp.callback_query(F.data == "search_all")
+async def cb_search_all(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await _run_search(callback.message, "all", None)
+    await safe_answer(callback)
+
+
+@dp.message(AdForm.searching, TextAnswer())
+async def process_search(message: types.Message, state: FSMContext):
+    stype = (await state.get_data()).get("search_type")
+    value = (message.text or "").strip()
+    if not value:
+        await message.answer("⚠️ Пустое значение.")
+        return
+    await state.clear()
+    await _run_search(message, stype, value)
+
+
+async def _run_search(target_message: types.Message, stype: str, value):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        if stype == "name":
+            sql = ("SELECT * FROM listings WHERE status='ACTIVE' AND LOWER(model) LIKE ? "
+                   "ORDER BY created_at DESC LIMIT 10")
+            params, title = (f"%{value.lower()}%",), f"🔍 Поиск: «{escape_html(value)}»"
+        elif stype == "section":
+            sql = ("SELECT * FROM listings WHERE status='ACTIVE' AND section=? "
+                   "ORDER BY created_at DESC LIMIT 10")
+            params, title = (value,), f"📱 Раздел: {escape_html(value)}"
+        elif stype == "city":
+            sql = ("SELECT * FROM listings WHERE status='ACTIVE' AND LOWER(city) LIKE ? "
+                   "ORDER BY created_at DESC LIMIT 10")
+            params, title = (f"%{value.lower()}%",), f"🌇 Город: {escape_html(value)}"
+        elif stype == "price":
+            try:
+                max_price = int(str(value).replace(" ", "").replace(",", ""))
+            except ValueError:
+                await target_message.answer("❌ Введите цену цифрами.")
+                return
+            sql = ("SELECT * FROM listings WHERE status='ACTIVE' AND "
+                   "CAST(REPLACE(price, ' ', '') AS INTEGER) <= ? "
+                   "ORDER BY created_at DESC LIMIT 10")
+            params, title = (max_price,), f"💸 До {max_price} руб."
+        elif stype == "all":
+            sql = "SELECT * FROM listings WHERE status='ACTIVE' ORDER BY created_at DESC LIMIT 10"
+            params, title = (), "🔥 Все актуальные"
+        else:
+            return
+        async with db.execute(sql, params) as cur:
+            ads = await cur.fetchall()
+    if not ads:
+        await target_message.answer(f"{title}\n\nНичего не найдено.", reply_markup=main_menu_kb())
+        return
+    lines, kb = [], []
+    for ad in ads:
+        lines.append(f"{section_icon(get_section(ad))} {escape_html(row_get(ad,'model','—'))} — "
+                     f"{escape_html(row_get(ad,'price','—'))} руб. — "
+                     f"{escape_html(row_get(ad,'city','—'))}")
+        kb.append([InlineKeyboardButton(
+            text=f"{row_get(ad,'model','—')[:30]} ({row_get(ad,'price','—')} руб.)",
+            callback_data=f"lot_{ad['id']}")])
+    kb.append([InlineKeyboardButton(text="🔍 Новый поиск", callback_data="search_menu")])
+    kb.append([InlineKeyboardButton(text="🏡 В главное меню", callback_data="main_menu")])
+    await target_message.answer(f"{title}\nНайдено: {len(ads)}\n\n" + "\n".join(lines),
+                                reply_markup=InlineKeyboardMarkup(inline_keyboard=kb),
+                                parse_mode="HTML")
+
+
+# ================== ИЗБРАННОЕ ==================
+@dp.callback_query(F.data == "favorites_menu")
+async def cb_favorites_menu(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await safe_edit_or_caption(callback.message,
+                               "⭐️ <b>Избранное</b>\n\nСохраняйте объявления, чтобы не потерять.",
+                               favorites_menu_kb())
+    await safe_answer(callback)
+
+
+@dp.callback_query(F.data == "fav_list")
+async def cb_fav_list(callback: types.CallbackQuery):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT f.listing_id, l.model, l.price, l.city, l.section "
+            "FROM favorites f JOIN listings l ON f.listing_id = l.id "
+            "WHERE f.user_id=? AND l.status='ACTIVE' ORDER BY f.created_at DESC LIMIT 30",
+            (callback.from_user.id,)) as cur:
+            favs = await cur.fetchall()
+    if not favs:
+        await safe_edit_or_caption(callback.message, "⭐️ У вас пока нет избранных объявлений.",
+                                   InlineKeyboardMarkup(inline_keyboard=[
+                                       [InlineKeyboardButton(text="🔍 Поиск", callback_data="search_menu")],
+                                       [InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")]]))
+        await safe_answer(callback)
+        return
+    lines, kb = [], []
+    for f in favs:
+        lines.append(f"{section_icon(get_section(f))} {escape_html(row_get(f,'model','—'))} — "
+                     f"{escape_html(row_get(f,'price','—'))} руб.")
+        kb.append([InlineKeyboardButton(text=f"❌ {row_get(f,'model','—')[:25]}",
+                                        callback_data=f"unsave_{f['listing_id']}")])
+    kb.append([InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")])
+    await safe_edit_or_caption(callback.message,
+                               f"⭐️ <b>Избранное</b> ({len(favs)})\n\n" + "\n".join(lines) +
+                               "\n\nНажмите, чтобы удалить:",
+                               InlineKeyboardMarkup(inline_keyboard=kb))
+    await safe_answer(callback)
+
+
+@dp.callback_query(F.data.startswith("save_"))
+async def cb_save(callback: types.CallbackQuery):
+    try:
+        listing_id = int(callback.data.split("_")[1])
+    except (IndexError, ValueError):
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT 1 FROM listings WHERE id=? AND status='ACTIVE'",
+                              (listing_id,)) as cur:
+            if not await cur.fetchone():
+                await safe_answer(callback, "Объявление не найдено или снято.", show_alert=True)
+                return
+        try:
+            await db.execute("INSERT INTO favorites (user_id, listing_id, created_at) VALUES (?,?,?)",
+                             (callback.from_user.id, listing_id, datetime.now().isoformat()))
+            await db.commit()
+        except sqlite3.IntegrityError:
+            await safe_answer(callback, "Уже в избранном.")
+            return
+    await safe_answer(callback, "⭐️ Добавлено в избранное", show_alert=True)
+
+
+@dp.callback_query(F.data.startswith("unsave_"))
+async def cb_unsave(callback: types.CallbackQuery):
+    try:
+        listing_id = int(callback.data.split("_")[1])
+    except (IndexError, ValueError):
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM favorites WHERE user_id=? AND listing_id=?",
+                         (callback.from_user.id, listing_id))
+        await db.commit()
+    await safe_answer(callback, "Удалено из избранного")
+    await cb_fav_list(callback)
 # ============================================================
 #  ЧАСТЬ 3/5
 # ============================================================
@@ -1316,28 +1777,66 @@ async def cb_my_ads(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "publish")
 async def cb_publish(callback: types.CallbackQuery):
     await safe_edit_or_caption(callback.message, "Выберите способ публикации", publish_type_kb())
-    await callback.answer()
+    await safe_answer(callback)
+
+
+@dp.callback_query(F.data == "pub_package")
+async def cb_pub_package(callback: types.CallbackQuery):
+    await safe_edit_or_caption(
+        callback.message,
+        "📦 <b>Пакеты объявлений</b>\n\n"
+        "Купите пакет и публикуйте без доплаты:\n\n"
+        "• 3 поста за 60⭐️ (−15%)\n• 5 постов за 90⭐️ (−28%)\n• 10 постов за 150⭐️ (−40%)\n\n"
+        "Баланс виден в профиле. При публикации списывается 1 пост вместо звёзд.",
+        package_kb())
+    await safe_answer(callback)
+
+
+@dp.callback_query(F.data.startswith("pkg_"))
+async def cb_pkg_buy(callback: types.CallbackQuery):
+    try:
+        count = int(callback.data.split("_")[1])
+    except (IndexError, ValueError):
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
+        return
+    if count not in PACKAGES:
+        await safe_answer(callback, "Некорректный пакет.", show_alert=True)
+        return
+    await bot.send_invoice(chat_id=callback.from_user.id,
+                           title=f"Пакет {count} объявлений",
+                           description=f"{count} публикаций на 7 дней каждая",
+                           payload=f"pkg_{count}_{callback.from_user.id}", currency="XTR",
+                           prices=[LabeledPrice(label="XTR", amount=PACKAGES[count]["price"])],
+                           provider_token="")
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "pub_free")
 async def cb_pub_free(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT post_balance FROM users WHERE user_id=?",
+                              (callback.from_user.id,)) as cur:
+            row = await cur.fetchone()
+            balance = row[0] if row else 0
+    extra = (f"\n\n📦 У вас есть баланс: {balance} постов. "
+             "Если продолжить, объявление будет на 7 дней из пакета.") if balance > 0 else ""
     await safe_edit_or_caption(
         callback.message,
-        "Отлично! Ваше объявление будет выставлено бесплатно на 24 часа, после чего оно будет "
-        "автоматически снято с продажи. Продление — 25 руб или 25 звёзд на 7 дней.",
+        "Отлично! Объявление будет выставлено бесплатно на 24 часа, после чего автоматически "
+        "снимется с продажи. Продление — 25 руб или 25 звёзд на 7 дней." + extra,
         InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="✅ Продолжить", callback_data="free_continue")],
             [InlineKeyboardButton(text="↩️ Назад", callback_data="publish")],
             [InlineKeyboardButton(text="🏡 В главное меню", callback_data="main_menu")]]))
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "free_continue")
 async def cb_free_continue(callback: types.CallbackQuery, state: FSMContext):
     await state.update_data(is_trial=True, paid=False, moderation_sent=False)
     await safe_edit_or_caption(callback.message, FORM_INTRO, ad_type_kb())
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "pub_paid")
@@ -1346,13 +1845,13 @@ async def cb_pub_paid(callback: types.CallbackQuery, state: FSMContext):
     await state.update_data(paid_context="new", moderation_sent=False)
     await safe_edit_or_caption(
         callback.message,
-        "Отлично! Ваше объявление будет выставлено на 7 дней, после окончания срока его "
-        "можно продлить.\n\nВыберите способ оплаты:",
+        "Объявление будет выставлено на 7 дней, после окончания срока его можно продлить.\n\n"
+        "Выберите способ оплаты:",
         InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="25⭐️", callback_data="pay_stars")],
             [InlineKeyboardButton(text="25💸", callback_data="pay_donatepay")],
             [InlineKeyboardButton(text="↩️ Назад", callback_data="publish")]]))
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "pay_stars")
@@ -1361,7 +1860,7 @@ async def cb_pay_stars(callback: types.CallbackQuery, state: FSMContext):
     if data.get("paid_context") == "renew":
         lot_id = data.get("renew_lot_id")
         if not lot_id:
-            await callback.answer("Объявление не найдено.", show_alert=True)
+            await safe_answer(callback, "Объявление не найдено.", show_alert=True)
             return
         await state.update_data(moderation_sent=False)
         payload, title = f"renew_{lot_id}_{callback.from_user.id}", "Продление объявления на 7 дней"
@@ -1371,7 +1870,7 @@ async def cb_pay_stars(callback: types.CallbackQuery, state: FSMContext):
                            description="JustTrade — размещение объявления",
                            payload=payload, currency="XTR",
                            prices=[LabeledPrice(label="XTR", amount=STARS_PRICE)], provider_token="")
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "pay_donatepay")
@@ -1379,28 +1878,28 @@ async def cb_pay_donatepay(callback: types.CallbackQuery, state: FSMContext):
     await state.update_data(donatepay_initiated=True, donatepay_pending=False)
     await safe_edit_or_caption(
         callback.message,
-        "⚠️ Пожертвование проверяет владелец бота @JustTechnic1. Потребуется:\n\n"
+        "⚠️ Пожертвование проверяет владелец @JustTechnic1. Потребуется:\n\n"
         "1) Отправить донат по ссылке ниже\n"
-        "2) В строке «Имя» указать ваш никнейм/юзернейм\n"
-        "3) Нажать «✅ Готово» — админ проверит поступление и подтвердит.",
+        "2) В строке «Имя» указать ваш юзернейм\n"
+        "3) Нажать «✅ Готово» — админ проверит поступление.",
         InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💸 Перейти к оплате", url=DONATEPAY_PAGE_URL)],
             [InlineKeyboardButton(text="✅ Готово", callback_data="donatepay_done")],
             [InlineKeyboardButton(text="↩️ Назад", callback_data="publish")],
             [InlineKeyboardButton(text="🏡 В главное меню", callback_data="main_menu")]]))
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "donatepay_done")
 async def cb_donatepay_done(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     if data.get("donatepay_pending"):
-        await callback.answer("Заявка уже отправлена, ожидайте проверки.", show_alert=True)
+        await safe_answer(callback, "Заявка уже отправлена, ожидайте.", show_alert=True)
         return
     context = data.get("paid_context", "new")
     lot_id = data.get("renew_lot_id") or 0
     if context == "renew" and not lot_id:
-        await callback.answer("Объявление не найдено.", show_alert=True)
+        await safe_answer(callback, "Объявление не найдено.", show_alert=True)
         return
     uid = callback.from_user.id
     uname = f"@{callback.from_user.username}" if callback.from_user.username else "нет username"
@@ -1417,18 +1916,18 @@ async def cb_donatepay_done(callback: types.CallbackQuery, state: FSMContext):
             reply_markup=kb, parse_mode="HTML")
     except Exception as e:
         log("donatepay request failed:", e)
-        await callback.answer("Ошибка, напишите в поддержку.", show_alert=True)
+        await safe_answer(callback, "Ошибка, напишите в поддержку.", show_alert=True)
         return
     await state.update_data(donatepay_pending=True)
     await safe_edit_or_caption(callback.message, "✅ Заявка отправлена админу. Ожидайте подтверждения.")
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data.startswith("promote_lot_"))
 async def cb_promote(callback: types.CallbackQuery, state: FSMContext):
     parts = callback.data.split("_")
     if len(parts) < 3 or not parts[2].isdigit():
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     lot_id = int(parts[2])
     async with aiosqlite.connect(DB_PATH) as db:
@@ -1437,24 +1936,24 @@ async def cb_promote(callback: types.CallbackQuery, state: FSMContext):
                               (lot_id, callback.from_user.id)) as cur:
             ad = await cur.fetchone()
     if not ad:
-        await callback.answer("Объявление не найдено.", show_alert=True)
+        await safe_answer(callback, "Объявление не найдено.", show_alert=True)
         return
     await state.update_data(promote_lot_id=lot_id, paid_context="promote", donatepay_pending=False)
     await safe_edit_or_caption(callback.message, PROMOTE_TEXT, promote_pay_kb())
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "promote_pay_stars")
 async def cb_promote_stars(callback: types.CallbackQuery, state: FSMContext):
     lot_id = (await state.get_data()).get("promote_lot_id")
     if not lot_id:
-        await callback.answer("Объявление не найдено.", show_alert=True)
+        await safe_answer(callback, "Объявление не найдено.", show_alert=True)
         return
     await bot.send_invoice(chat_id=callback.from_user.id, title="Поднятие объявления в топ",
                            description="Закрепление в канале на 7 дней + пометка ТОП",
                            payload=f"promote_{lot_id}_{callback.from_user.id}", currency="XTR",
                            prices=[LabeledPrice(label="XTR", amount=STARS_PRICE)], provider_token="")
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "promote_pay_donatepay")
@@ -1468,7 +1967,7 @@ async def cb_promote_donatepay(callback: types.CallbackQuery, state: FSMContext)
             [InlineKeyboardButton(text="💸 Перейти к оплате", url=DONATEPAY_PAGE_URL)],
             [InlineKeyboardButton(text="✅ Готово", callback_data="promote_donatepay_done")],
             [InlineKeyboardButton(text="↩️ Назад", callback_data="promote_back")]]))
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "promote_back")
@@ -1477,18 +1976,18 @@ async def cb_promote_back(callback: types.CallbackQuery, state: FSMContext):
         await safe_edit_or_caption(callback.message, PROMOTE_TEXT, promote_pay_kb())
     else:
         await safe_edit_or_caption(callback.message, "Объявление не найдено.", main_menu_kb())
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "promote_donatepay_done")
 async def cb_promote_donatepay_done(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     if data.get("donatepay_pending"):
-        await callback.answer("Заявка уже отправлена.", show_alert=True)
+        await safe_answer(callback, "Заявка уже отправлена.", show_alert=True)
         return
     lot_id = data.get("promote_lot_id")
     if not lot_id:
-        await callback.answer("Объявление не найдено.", show_alert=True)
+        await safe_answer(callback, "Объявление не найдено.", show_alert=True)
         return
     uid = callback.from_user.id
     uname = f"@{callback.from_user.username}" if callback.from_user.username else "нет username"
@@ -1503,11 +2002,11 @@ async def cb_promote_donatepay_done(callback: types.CallbackQuery, state: FSMCon
                                reply_markup=kb, parse_mode="HTML")
     except Exception as e:
         log("promote request failed:", e)
-        await callback.answer("Ошибка, напишите в поддержку.", show_alert=True)
+        await safe_answer(callback, "Ошибка, напишите в поддержку.", show_alert=True)
         return
     await state.update_data(donatepay_pending=True)
     await safe_edit_or_caption(callback.message, "✅ Заявка отправлена админу. Ожидайте подтверждения.")
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "verify_start")
@@ -1516,13 +2015,13 @@ async def cb_verify_start(callback: types.CallbackQuery, state: FSMContext):
     await safe_edit_or_caption(
         callback.message,
         "🛡 <b>Верификация продавца</b>\n\n"
-        "Галочка «✅ Проверенный продавец» появится в профиле и во всех ваших объявлениях.\n\n"
+        "Галочка «✅ Проверенный продавец» появится в профиле и во всех объявлениях.\n\n"
         "Выберите способ оплаты:",
         InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="25⭐️", callback_data="verify_stars")],
             [InlineKeyboardButton(text="25💸", callback_data="verify_donatepay")],
             [InlineKeyboardButton(text="↩️ Назад", callback_data="profile")]]))
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "verify_stars")
@@ -1531,7 +2030,7 @@ async def cb_verify_stars(callback: types.CallbackQuery):
                            description="Галочка «Проверенный продавец»",
                            payload=f"verify_{callback.from_user.id}", currency="XTR",
                            prices=[LabeledPrice(label="XTR", amount=STARS_PRICE)], provider_token="")
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "verify_donatepay")
@@ -1543,13 +2042,13 @@ async def cb_verify_donatepay(callback: types.CallbackQuery, state: FSMContext):
             [InlineKeyboardButton(text="💸 Перейти к оплате", url=DONATEPAY_PAGE_URL)],
             [InlineKeyboardButton(text="✅ Готово", callback_data="verify_donatepay_done")],
             [InlineKeyboardButton(text="↩️ Назад", callback_data="verify_start")]]))
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "verify_donatepay_done")
 async def cb_verify_donatepay_done(callback: types.CallbackQuery, state: FSMContext):
     if (await state.get_data()).get("donatepay_pending"):
-        await callback.answer("Заявка уже отправлена.", show_alert=True)
+        await safe_answer(callback, "Заявка уже отправлена.", show_alert=True)
         return
     uid = callback.from_user.id
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -1563,11 +2062,11 @@ async def cb_verify_donatepay_done(callback: types.CallbackQuery, state: FSMCont
                                f"ID: <code>{uid}</code>\n\nПодтвердите оплату 25₽.",
                                reply_markup=kb, parse_mode="HTML")
     except Exception:
-        await callback.answer("Ошибка.", show_alert=True)
+        await safe_answer(callback, "Ошибка.", show_alert=True)
         return
     await state.update_data(donatepay_pending=True)
     await safe_edit_or_caption(callback.message, "✅ Заявка отправлена админу.")
-    await callback.answer()
+    await safe_answer(callback)
 
 
 async def mark_verified(user_id: int):
@@ -1590,36 +2089,36 @@ async def mark_verified(user_id: int):
 @dp.callback_query(F.data.startswith("dp_verify_confirm_"))
 async def cb_dp_verify_confirm(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Нет доступа", show_alert=True)
+        await safe_answer(callback, "Нет доступа", show_alert=True)
         return
     parts = callback.data.split("_")
     if len(parts) < 4 or not parts[3].isdigit():
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     user_id = int(parts[3])
     await mark_verified(user_id)
     await audit(f"🛡 Верификация выдана вручную: <code>{user_id}</code>")
     try:
-        await bot.send_message(user_id, "✅ Верификация подтверждена! Галочка появилась в профиле.")
+        await bot.send_message(user_id, "✅ Верификация подтверждена! Галочка в профиле.")
     except Exception:
         pass
     await safe_append_and_edit(callback.message, "\n\n✅ Подтверждено")
-    await callback.answer("Подтверждено")
+    await safe_answer(callback, "Подтверждено")
 
 
 @dp.callback_query(F.data.startswith("dp_confirm_"))
 async def cb_dp_confirm(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Нет доступа", show_alert=True)
+        await safe_answer(callback, "Нет доступа", show_alert=True)
         return
     parts = callback.data.split("_")
     if len(parts) < 5:
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     try:
         user_id, context, lot_id = int(parts[2]), parts[3], int(parts[4])
     except ValueError:
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     if context == "renew" and lot_id:
         async with aiosqlite.connect(DB_PATH) as db:
@@ -1627,7 +2126,7 @@ async def cb_dp_confirm(callback: types.CallbackQuery):
             async with db.execute("SELECT * FROM listings WHERE id=?", (lot_id,)) as cur:
                 ad = await cur.fetchone()
         if not ad:
-            await callback.answer("Объявление не найдено.", show_alert=True)
+            await safe_answer(callback, "Объявление не найдено.", show_alert=True)
             return
         caption = await rebuild_caption(ad, status="АКТУАЛЬНО")
         new_expires = (datetime.now() + timedelta(days=7)).isoformat()
@@ -1637,13 +2136,12 @@ async def cb_dp_confirm(callback: types.CallbackQuery):
             await db.commit()
         await audit(f"💰 DonatePay продление #{lot_id} для <code>{user_id}</code>")
         try:
-            await bot.send_message(user_id, "✅ Оплата подтверждена! Публикация продлена на 7 дней.")
+            await bot.send_message(user_id, "✅ Оплата подтверждена! Продлено на 7 дней.")
         except Exception:
             pass
     else:
-        user_state = fsm_for_user(user_id)
-        await user_state.update_data(is_trial=False, paid=True, moderation_sent=False,
-                                     donatepay_pending=False)
+        await fsm_for_user(user_id).update_data(is_trial=False, paid=True,
+                                                moderation_sent=False, donatepay_pending=False)
         await audit(f"💰 DonatePay новое объявление для <code>{user_id}</code>")
         try:
             await bot.send_message(user_id, "✅ Оплата подтверждена!\n\n" + FORM_INTRO,
@@ -1651,29 +2149,29 @@ async def cb_dp_confirm(callback: types.CallbackQuery):
         except Exception:
             pass
     await safe_append_and_edit(callback.message, "\n\n✅ Подтверждено")
-    await callback.answer("Подтверждено")
+    await safe_answer(callback, "Подтверждено")
 
 
 @dp.callback_query(F.data.startswith("dp_promote_confirm_"))
 async def cb_dp_promote_confirm(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Нет доступа", show_alert=True)
+        await safe_answer(callback, "Нет доступа", show_alert=True)
         return
     parts = callback.data.split("_")
     if len(parts) < 5:
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     try:
         user_id, lot_id = int(parts[3]), int(parts[4])
     except ValueError:
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM listings WHERE id=?", (lot_id,)) as cur:
             ad = await cur.fetchone()
     if not ad:
-        await callback.answer("Объявление не найдено.", show_alert=True)
+        await safe_answer(callback, "Объявление не найдено.", show_alert=True)
         return
     until = (datetime.now() + timedelta(days=7)).isoformat()
     caption = await rebuild_caption(ad, promoted=True)
@@ -1684,44 +2182,45 @@ async def cb_dp_promote_confirm(callback: types.CallbackQuery):
     await pin_first_posts(ad)
     await audit(f"🚀 ТОП выдан вручную #{lot_id} для <code>{user_id}</code>")
     try:
-        await bot.send_message(user_id, "✅ Оплата подтверждена! Объявление закреплено в топе на 7 дней.")
+        await bot.send_message(user_id, "✅ Оплата подтверждена! Объявление в топе на 7 дней.")
     except Exception:
         pass
     await safe_append_and_edit(callback.message, "\n\n✅ Подтверждено")
-    await callback.answer("Подтверждено")
+    await safe_answer(callback, "Подтверждено")
 
 
 @dp.callback_query(F.data.startswith("dp_reject_"))
 async def cb_dp_reject(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Нет доступа", show_alert=True)
+        await safe_answer(callback, "Нет доступа", show_alert=True)
         return
     parts = callback.data.split("_")
     if len(parts) < 3 or not parts[2].isdigit():
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     try:
         await bot.send_message(int(parts[2]),
-                               "❌ Оплата через DonatePay не подтверждена. Если вы уверены, что "
-                               f"отправили донат — напишите в поддержку: {SUPPORT_CONTACT}")
+                               "❌ Оплата через DonatePay не подтверждена. Если уверены, что "
+                               f"отправили донат — напишите: {SUPPORT_CONTACT}")
     except Exception:
         pass
     await safe_append_and_edit(callback.message, "\n\n❌ Отклонено")
-    await callback.answer("Отклонено")
+    await safe_answer(callback, "Отклонено")
 
 
 @dp.pre_checkout_query()
 async def pre_checkout(query: PreCheckoutQuery):
     pl = query.invoice_payload or ""
     uid = query.from_user.id
-    valid = (query.currency == "XTR" and query.total_amount == STARS_PRICE and (
-        pl == f"pub_{uid}" or pl == f"verify_{uid}"
+    valid = (query.currency == "XTR" and (
+        pl in (f"pub_{uid}", f"verify_{uid}")
         or re.fullmatch(rf"renew_\d+_{uid}", pl)
-        or re.fullmatch(rf"promote_\d+_{uid}", pl)))
+        or re.fullmatch(rf"promote_\d+_{uid}", pl)
+        or re.fullmatch(rf"pkg_\d+_{uid}", pl)))
     if not valid:
         await flag_suspicious("pre_checkout")
-        await audit(f"🚫 pre_checkout отклонён: user <code>{uid}</code>, "
-                    f"payload <code>{escape_html(pl)}</code>, amount {query.total_amount}")
+        await audit(f"🚫 pre_checkout отклонён: <code>{uid}</code>, "
+                    f"<code>{escape_html(pl)}</code>, {query.total_amount}")
     await query.answer(ok=bool(valid), error_message="Платёж отклонён. Начните заново: /menu")
 
 
@@ -1732,7 +2231,7 @@ async def cb_adtype(callback: types.CallbackQuery, state: FSMContext):
                             category=None, subcategory=None, model=None, memory=None)
     await state.set_state(AdForm.choosing_section)
     await safe_edit_or_caption(callback.message, SECTION_PROMPT, section_kb())
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "back_to_adtype")
@@ -1740,20 +2239,20 @@ async def back_to_adtype(callback: types.CallbackQuery, state: FSMContext):
     await state.update_data(section=None, category=None, subcategory=None)
     await state.set_state(AdForm.choosing_section)
     await safe_edit_or_caption(callback.message, FORM_INTRO, ad_type_kb())
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data.startswith("sec_"), AdForm.choosing_section)
 async def cb_section(callback: types.CallbackQuery, state: FSMContext):
     section = SECTION_CODES.get(callback.data.split("_", 1)[1])
     if not section:
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     await state.update_data(section=section, category=None, subcategory=None,
                             model=None, memory=None)
     await state.set_state(AdForm.choosing_category)
     await safe_edit_or_caption(callback.message, category_prompt(section), category_kb(section))
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "back_to_section")
@@ -1761,14 +2260,14 @@ async def back_to_section(callback: types.CallbackQuery, state: FSMContext):
     await state.update_data(section=None, category=None, subcategory=None, model=None, memory=None)
     await state.set_state(AdForm.choosing_section)
     await safe_edit_or_caption(callback.message, SECTION_PROMPT, section_kb())
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data.startswith("cat_"), AdForm.choosing_category)
 async def cb_category(callback: types.CallbackQuery, state: FSMContext):
     info = CODE_TO_CATEGORY.get(callback.data.split("_", 1)[1])
     if not info:
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     section, category_name = info
     await state.update_data(section=section, category=category_name, subcategory=None,
@@ -1782,7 +2281,7 @@ async def cb_category(callback: types.CallbackQuery, state: FSMContext):
         await state.set_state(AdForm.entering_model)
         text, kb = name_step_content(await state.get_data())
         await safe_edit_or_caption(callback.message, text, kb)
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data.startswith("subcat_"), AdForm.choosing_subcategory)
@@ -1792,12 +2291,12 @@ async def cb_subcategory(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(AdForm.entering_model)
     text, kb = name_step_content(await state.get_data())
     await safe_edit_or_caption(callback.message, text, kb)
-    await callback.answer()
+    await safe_answer(callback)
 
 
 async def _need_form(callback, data) -> bool:
     if not data.get("category"):
-        await callback.answer("Сессия устарела, начните заново: /menu", show_alert=True)
+        await safe_answer(callback, "Сессия устарела, начните заново: /menu", show_alert=True)
         return False
     return True
 
@@ -1808,20 +2307,20 @@ async def back_to_category(callback: types.CallbackQuery, state: FSMContext):
     await state.update_data(category=None, subcategory=None, model=None, memory=None)
     await state.set_state(AdForm.choosing_category)
     await safe_edit_or_caption(callback.message, category_prompt(section), category_kb(section))
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "back_to_subcategory")
 async def back_to_subcategory(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
-    category = data.get("category")
-    subcats = SUBCATEGORIES.get(get_section(data), {}).get(category)
+    subcats = SUBCATEGORIES.get(get_section(data), {}).get(data.get("category"))
     if subcats:
         await state.update_data(subcategory=None, model=None, memory=None)
         await state.set_state(AdForm.choosing_subcategory)
-        await safe_edit_or_caption(callback.message, f"{category}.\n\nВыберите подкатегорию:",
+        await safe_edit_or_caption(callback.message,
+                                   f"{data.get('category')}.\n\nВыберите подкатегорию:",
                                    subcategory_kb(subcats))
-        await callback.answer()
+        await safe_answer(callback)
     else:
         await back_to_category(callback, state)
 
@@ -1835,7 +2334,7 @@ async def back_to_model(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(AdForm.entering_model)
     text, kb = name_step_content(data)
     await safe_edit_or_caption(callback.message, text, kb)
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "back_to_size")
@@ -1856,7 +2355,7 @@ async def back_to_size(callback: types.CallbackQuery, state: FSMContext):
         await state.set_state(AdForm.entering_size)
         text, kb = size_step_content(data)
     await safe_edit_or_caption(callback.message, text, kb)
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "back_to_description")
@@ -1870,7 +2369,7 @@ async def back_to_description(callback: types.CallbackQuery, state: FSMContext):
         callback.message,
         f"{form_label(data)}, 📃Описание\n\n{desc_prompt(get_section(data), data.get('memory') != '—')}",
         step_kb("back_to_size"))
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "back_to_price")
@@ -1883,7 +2382,7 @@ async def back_to_price(callback: types.CallbackQuery, state: FSMContext):
     await safe_edit_or_caption(
         callback.message, f"{form_label(data)}, 🪎Цена\n\nУкажите цену, которую считаете нужной.\n"
         "Валюту, точки и пробелы указывать не нужно", step_kb("back_to_description"))
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "back_to_city")
@@ -1896,7 +2395,7 @@ async def back_to_city(callback: types.CallbackQuery, state: FSMContext):
     await safe_edit_or_caption(
         callback.message, f"{form_label(data)}, 🌇Город\n\nУкажите город самовывоз — только название.\n"
         "Пример: Москва, Санкт-Петербург, Нижний Новгород", step_kb("back_to_price"))
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "back_to_delivery")
@@ -1909,7 +2408,7 @@ async def back_to_delivery(callback: types.CallbackQuery, state: FSMContext):
     await safe_edit_or_caption(
         callback.message, f"{form_label(data)}, 🗃️Доставка\n\n{delivery_prompt(get_section(data))}",
         delivery_kb())
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "back_to_photos")
@@ -1919,7 +2418,7 @@ async def back_to_photos(callback: types.CallbackQuery, state: FSMContext):
         return
     await state.set_state(AdForm.uploading_photos)
     await safe_edit_or_caption(callback.message, f"{form_label(data)}, {PHOTOS_PROMPT}", photos_kb())
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.message(AdForm.entering_model, TextAnswer())
@@ -1967,7 +2466,7 @@ async def cb_size(callback: types.CallbackQuery, state: FSMContext):
             callback.message,
             f"{form_label(data)}, 📏Размер\n\nНапишите размер вручную: например 46, 48, 50 или XXL.",
             step_kb("back_to_size"))
-        await callback.answer()
+        await safe_answer(callback)
         return
     await state.update_data(memory=value)
     data = await state.get_data()
@@ -1975,7 +2474,7 @@ async def cb_size(callback: types.CallbackQuery, state: FSMContext):
     await safe_edit_or_caption(
         callback.message, f"{form_label(data)}, 📃Описание\n\n{desc_prompt(get_section(data), True)}",
         step_kb("back_to_size"))
-    await callback.answer(f"Размер: {value}")
+    await safe_answer(callback, f"Размер: {value}")
 
 
 @dp.message(AdForm.entering_size, TextAnswer())
@@ -2039,7 +2538,7 @@ async def process_delivery(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(AdForm.uploading_photos)
     data = await state.get_data()
     await safe_edit_or_caption(callback.message, f"{form_label(data)}, {PHOTOS_PROMPT}", photos_kb())
-    await callback.answer()
+    await safe_answer(callback)
 
 
 _photo_locks: Dict[int, asyncio.Lock] = {}
@@ -2080,7 +2579,7 @@ async def photos_done(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     photos = data.get("photos") or []
     if not photos:
-        await callback.answer("Загрузите хотя бы одно фото!", show_alert=True)
+        await safe_answer(callback, "Загрузите хотя бы одно фото!", show_alert=True)
         return
     section = get_section(data)
     tags = " ".join(t for t in (hashtag(section), hashtag(data.get("category")),
@@ -2088,25 +2587,24 @@ async def photos_done(callback: types.CallbackQuery, state: FSMContext):
     text = ("🔍Предпросмотр\n\nПроверь текст и вложения на наличие ошибок. "
             "Если всё нормально — отправь на модерацию.\n\n"
             f"✅АКТУАЛЬНО✅\n{tags}\n{hashtag(data.get('city'))}\n\n"
-            f"{ad_type_label(data.get('ad_type'))}\n\n"
-            f"📦 {data['model']}\n\n")
+            f"{ad_type_label(data.get('ad_type'))}\n\n📦 {data['model']}\n\n")
     if data.get("memory") and data["memory"] != "—":
         text += f"{size_label(section)}: {data['memory']}\n\n"
     text += (f"{data['description']}\n\n🇷🇺{data['city']}\n💸{data['price']}\n"
              f"🚛{data['delivery']}\n\n🥷🏻{callback.from_user.first_name}")
     if tg_len(text) > MAX_CAPTION:
-        await callback.answer("Описание слишком длинное, сократите.", show_alert=True)
+        await safe_answer(callback, "Описание слишком длинное, сократите.", show_alert=True)
         return
     await state.set_state(AdForm.preview)
     kb = preview_kb()
     if len(photos) == 1:
         await callback.message.answer_photo(photo=photos[0], caption=text, reply_markup=kb)
     else:
-        media = [InputMediaPhoto(media=ph, caption=text if i == 0 else None)
-                 for i, ph in enumerate(photos)]
-        await callback.message.answer_media_group(media=media)
+        await callback.message.answer_media_group(
+            media=[InputMediaPhoto(media=ph, caption=text if i == 0 else None)
+                   for i, ph in enumerate(photos)])
         await callback.message.answer("Выберите действие:", reply_markup=kb)
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "reset_ad")
@@ -2117,56 +2615,70 @@ async def reset_ad(callback: types.CallbackQuery, state: FSMContext):
     except Exception:
         pass
     await show_main_menu(callback.message, callback.from_user.id, callback.from_user.first_name)
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "send_moderation", AdForm.preview)
 async def send_moderation(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     if data.get("moderation_sent"):
-        await callback.answer("Объявление уже отправлено на модерацию.", show_alert=True)
+        await safe_answer(callback, "Объявление уже на модерации.", show_alert=True)
         return
     if not data.get("model") or not data.get("photos"):
-        await callback.answer("Анкета заполнена не полностью. Начните заново: /menu", show_alert=True)
+        await safe_answer(callback, "Анкета не заполнена. Начните заново: /menu", show_alert=True)
         return
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT COUNT(*) FROM listings WHERE user_id=? AND status='PENDING_MODERATION'",
                               (callback.from_user.id,)) as cur:
             if (await cur.fetchone())[0] >= MAX_PENDING:
-                await callback.answer(f"У вас уже {MAX_PENDING} объявления на модерации. "
-                                      "Дождитесь решения.", show_alert=True)
+                await safe_answer(callback, f"У вас уже {MAX_PENDING} объявления на модерации.",
+                                  show_alert=True)
                 return
         since = (datetime.now() - timedelta(days=1)).isoformat()
         async with db.execute("SELECT COUNT(*) FROM listings WHERE user_id=? AND created_at>=?",
                               (callback.from_user.id, since)) as cur:
             if (await cur.fetchone())[0] >= MAX_PER_DAY:
-                await callback.answer(f"Лимит {MAX_PER_DAY} объявления в сутки. Попробуйте завтра.",
-                                      show_alert=True)
+                await safe_answer(callback, f"Лимит {MAX_PER_DAY} объявления в сутки.", show_alert=True)
                 return
-    section = get_section(data)
+
     is_trial = bool(data.get("is_trial", True))
+    paid = bool(data.get("paid", False))
+    package_used = False
+    if not paid:
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute("SELECT post_balance FROM users WHERE user_id=?",
+                                  (callback.from_user.id,)) as cur:
+                row = await cur.fetchone()
+                balance = row[0] if row else 0
+            if balance > 0:
+                await db.execute("UPDATE users SET post_balance = post_balance - 1 WHERE user_id=?",
+                                 (callback.from_user.id,))
+                await db.commit()
+                package_used, is_trial = True, False
+
+    section = get_section(data)
     try:
         lot_id = await save_listing(callback.from_user.id, data,
                                     status="PENDING_MODERATION", is_trial=is_trial)
     except Exception as e:
         log("save_listing error:", e)
-        await callback.answer("Ошибка сохранения, попробуй ещё раз.", show_alert=True)
+        await safe_answer(callback, "Ошибка сохранения, попробуй ещё раз.", show_alert=True)
         return
     await state.update_data(moderation_sent=True)
+    pkg_text = " (из пакета, 7 дней)" if package_used else ""
     await safe_edit_or_caption(
         callback.message,
-        f"Объявление отправлено на модерацию!\n\nРаздел: {section}\n"
+        f"Объявление отправлено на модерацию!{pkg_text}\n\nРаздел: {section}\n"
         f"Публикация: {', '.join(SECTION_CHANNELS.get(section, []))}\n\n"
-        "Как только модератор примет пост — придёт уведомление вам в чат с ботом.")
+        "Как только модератор примет пост — придёт уведомление.")
     admin_text = (
         f"🔔 Новое объявление на модерации #{lot_id}\n\n"
         f"Пользователь: {callback.from_user.first_name} (@{callback.from_user.username or 'нет'})\n"
         f"ID: {callback.from_user.id}\n"
-        f"Тариф: {'бесплатно 24ч' if is_trial else 'оплачено 7 дней'}\n"
+        f"Тариф: {'бесплатно 24ч' if is_trial else 'оплачено 7 дней'}{pkg_text}\n"
         f"Раздел: {section} → {data.get('category')}"
         + (f" → {data['subcategory']}" if data.get("subcategory") else "") + "\n"
-        f"Тип: {ad_type_label(data.get('ad_type'))}\n"
-        f"Название: {data.get('model')}\n")
+        f"Тип: {ad_type_label(data.get('ad_type'))}\nНазвание: {data.get('model')}\n")
     if data.get("memory") and data["memory"] != "—":
         admin_text += f"{size_label(section)}: {data['memory']}\n"
     admin_text += (f"Цена: {data.get('price')} | Город: {data.get('city')}\n"
@@ -2178,12 +2690,13 @@ async def send_moderation(callback: types.CallbackQuery, state: FSMContext):
     ok = False
     try:
         if len(photos) == 1:
-            await bot.send_photo(ADMIN_ID, photo=photos[0], caption=admin_text[:1024], reply_markup=admin_kb)
+            await bot.send_photo(ADMIN_ID, photo=photos[0], caption=admin_text[:1024],
+                                 reply_markup=admin_kb)
             ok = True
         elif photos:
-            media = [InputMediaPhoto(media=ph, caption=admin_text[:1024] if i == 0 else None)
-                     for i, ph in enumerate(photos)]
-            await bot.send_media_group(ADMIN_ID, media=media)
+            await bot.send_media_group(
+                ADMIN_ID, media=[InputMediaPhoto(media=ph, caption=admin_text[:1024] if i == 0 else None)
+                                 for i, ph in enumerate(photos)])
             await bot.send_message(ADMIN_ID, admin_text, reply_markup=admin_kb)
             ok = True
     except Exception as e:
@@ -2194,7 +2707,7 @@ async def send_moderation(callback: types.CallbackQuery, state: FSMContext):
         except Exception as e:
             log("send text to admin failed:", e)
     await state.clear()
-    await callback.answer()
+    await safe_answer(callback)
 
 
 async def notify_subscribers(row, first_channel, first_message_id):
@@ -2203,7 +2716,7 @@ async def notify_subscribers(row, first_channel, first_message_id):
             db.row_factory = aiosqlite.Row
             async with db.execute("SELECT DISTINCT s.user_id, s.keyword FROM subscriptions s "
                                   "LEFT JOIN users u ON u.user_id = s.user_id "
-                                  "WHERE IFNULL(u.blocked,0) = 0") as cur:
+                                  "WHERE IFNULL(u.blocked,0)=0 AND IFNULL(u.banned,0)=0") as cur:
                 subs = await cur.fetchall()
         haystack = " ".join(str(row_get(row, k, "")) for k in
                             ("model", "description", "section", "category", "subcategory")).lower()
@@ -2231,47 +2744,57 @@ async def notify_subscribers(row, first_channel, first_message_id):
 @dp.callback_query(F.data.startswith("approve_"))
 async def approve_ad(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Нет доступа", show_alert=True)
+        await safe_answer(callback, "Нет доступа", show_alert=True)
         return
     try:
         lot_id = int(callback.data.split("_")[1])
     except (IndexError, ValueError):
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM listings WHERE id=?", (lot_id,)) as cur:
             row = await cur.fetchone()
     if not row:
-        await callback.answer("Объявление не найдено", show_alert=True)
+        await safe_answer(callback, "Объявление не найдено (база могла сброситься)", show_alert=True)
         return
     if row_get(row, "status") == "ACTIVE":
-        await callback.answer("Уже опубликовано.", show_alert=True)
+        await safe_answer(callback, "Уже опубликовано.", show_alert=True)
         return
     section = get_section(row)
     channels = SECTION_CHANNELS.get(section) or SECTION_CHANNELS[DEFAULT_SECTION]
     post_text = build_post_text(row, author_tag=await get_author_tag(row["user_id"]),
                                 author_id=row["user_id"], verified=await is_verified(row["user_id"]))
     photos = [p for p in (row_get(row, "photos", "") or "").split(",") if p]
+    save_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⭐️ Сохранить", callback_data=f"save_{lot_id}")]])
     saved, first_ch, first_mid, errors = [], "", 0, []
     for channel in channels:
         try:
             if len(photos) == 1:
-                sent = await bot.send_photo(channel, photo=photos[0], caption=post_text, parse_mode="HTML")
+                sent = await bot.send_photo(channel, photo=photos[0], caption=post_text,
+                                            parse_mode="HTML", reply_markup=save_kb)
                 saved.append(f"{channel}:{sent.message_id}")
                 if not first_ch:
                     first_ch, first_mid = channel, sent.message_id
             elif photos:
-                media = [InputMediaPhoto(media=ph, caption=post_text if i == 0 else None,
-                                         parse_mode="HTML" if i == 0 else None)
-                         for i, ph in enumerate(photos)]
-                msgs = await bot.send_media_group(channel, media=media)
+                msgs = await bot.send_media_group(
+                    channel, media=[InputMediaPhoto(media=ph, caption=post_text if i == 0 else None,
+                                                    parse_mode="HTML" if i == 0 else None)
+                                    for i, ph in enumerate(photos)])
                 for m in msgs:
                     saved.append(f"{channel}:{m.message_id}")
                 if not first_ch:
                     first_ch, first_mid = channel, msgs[0].message_id
+                try:
+                    await bot.edit_message_reply_markup(chat_id=channel,
+                                                        message_id=msgs[0].message_id,
+                                                        reply_markup=save_kb)
+                except Exception:
+                    pass
             else:
-                sent = await bot.send_message(channel, post_text, parse_mode="HTML")
+                sent = await bot.send_message(channel, post_text, parse_mode="HTML",
+                                              reply_markup=save_kb)
                 saved.append(f"{channel}:{sent.message_id}")
                 if not first_ch:
                     first_ch, first_mid = channel, sent.message_id
@@ -2279,7 +2802,7 @@ async def approve_ad(callback: types.CallbackQuery):
             errors.append(f"{channel}: {e}")
             log(f"publish {channel} failed:", e)
     if not saved:
-        await callback.answer("Не удалось опубликовать ни в один канал.", show_alert=True)
+        await safe_answer(callback, "Не удалось опубликовать ни в один канал.", show_alert=True)
         try:
             await bot.send_message(ADMIN_ID, f"❌ Публикация #{lot_id} ({section}) провалилась:\n"
                                              + scrub("\n".join(errors))[:1500])
@@ -2304,25 +2827,25 @@ async def approve_ad(callback: types.CallbackQuery):
     await safe_edit_or_caption(callback.message,
                                f"Объявление одобрено и опубликовано.\nРаздел: {section}\n"
                                + ", ".join(dict.fromkeys(p.rsplit(":", 1)[0] for p in saved)))
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data.startswith("reject_"))
 async def reject_ad(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Нет доступа", show_alert=True)
+        await safe_answer(callback, "Нет доступа", show_alert=True)
         return
     try:
         lot_id = int(callback.data.split("_")[1])
     except (IndexError, ValueError):
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT user_id, charge_id FROM listings WHERE id=?", (lot_id,)) as cur:
             row = await cur.fetchone()
         if not row:
-            await callback.answer("Объявление не найдено", show_alert=True)
+            await safe_answer(callback, "Объявление не найдено", show_alert=True)
             return
         await db.execute("UPDATE listings SET status='REJECTED' WHERE id=?", (lot_id,))
         await db.commit()
@@ -2330,7 +2853,7 @@ async def reject_ad(callback: types.CallbackQuery):
     if charge_id:
         try:
             await bot.refund_star_payment(user_id=row["user_id"], telegram_payment_charge_id=charge_id)
-            await audit(f"↩️ Возврат Stars #{lot_id} пользователю <code>{row['user_id']}</code>")
+            await audit(f"↩️ Возврат Stars #{lot_id} → <code>{row['user_id']}</code>")
         except Exception as e:
             log("refund failed:", e)
     try:
@@ -2342,7 +2865,7 @@ async def reject_ad(callback: types.CallbackQuery):
     except Exception:
         pass
     await safe_edit_or_caption(callback.message, "Объявление отклонено.")
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data.startswith("lot_"))
@@ -2350,18 +2873,16 @@ async def cb_lot_details(callback: types.CallbackQuery):
     try:
         lot_id = int(callback.data.split("_")[1])
     except (IndexError, ValueError):
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM listings WHERE id=?", (lot_id,)) as cur:
             ad = await cur.fetchone()
     if not ad:
-        await callback.answer("Объявление не найдено", show_alert=True)
+        await safe_answer(callback, "Объявление не найдено", show_alert=True)
         return
-    if ad["user_id"] != callback.from_user.id and callback.from_user.id != ADMIN_ID:
-        await callback.answer("Это не ваше объявление.", show_alert=True)
-        return
+    is_owner = ad["user_id"] == callback.from_user.id
     ch, mid = row_get(ad, "channel"), row_get(ad, "message_id")
     status = row_get(ad, "status", "—")
     text = (f"{row_get(ad,'model','—')}\n{row_get(ad,'price','—')} руб.\n"
@@ -2372,11 +2893,15 @@ async def cb_lot_details(callback: types.CallbackQuery):
     if ch and mid:
         kb.append([InlineKeyboardButton(text="🔗 Открыть в канале",
                                         url=f"https://t.me/{str(ch).lstrip('@')}/{mid}")])
-    if status == "ACTIVE":
+    if not is_owner:
+        kb.append([InlineKeyboardButton(text="⭐️ Сохранить в избранное",
+                                        callback_data=f"save_{lot_id}")])
+    if is_owner and status == "ACTIVE":
         kb.append([InlineKeyboardButton(text="🗑️ Снять с продажи", callback_data=f"remove_{lot_id}")])
+    kb.append([InlineKeyboardButton(text="🔍 Новый поиск", callback_data="search_menu")])
     kb.append([InlineKeyboardButton(text="↩️ Назад", callback_data="my_ads")])
     await callback.message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data.startswith("remove_"))
@@ -2384,7 +2909,7 @@ async def cb_remove_ad(callback: types.CallbackQuery):
     try:
         lot_id = int(callback.data.split("_")[1])
     except (IndexError, ValueError):
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
@@ -2392,10 +2917,10 @@ async def cb_remove_ad(callback: types.CallbackQuery):
                               (lot_id, callback.from_user.id)) as cur:
             ad = await cur.fetchone()
         if not ad:
-            await callback.answer("Объявление не найдено или уже снято.", show_alert=True)
+            await safe_answer(callback, "Объявление не найдено или уже снято.", show_alert=True)
             return
-        await db.execute("UPDATE listings SET status='SOLD', is_promoted=0, promoted_until=NULL WHERE id=?",
-                         (lot_id,))
+        await db.execute("UPDATE listings SET status='SOLD', is_promoted=0, promoted_until=NULL "
+                         "WHERE id=?", (lot_id,))
         await db.commit()
     if bool(row_get(ad, "is_promoted", 0)):
         await unpin_first_posts(ad)
@@ -2404,23 +2929,21 @@ async def cb_remove_ad(callback: types.CallbackQuery):
         await db.execute("UPDATE listings SET full_caption=? WHERE id=?", (caption, lot_id))
         await db.commit()
     await safe_edit_or_caption(callback.message, "Объявление снято с продажи.", main_menu_kb())
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "forget_ask")
 async def forget_ask(callback: types.CallbackQuery):
     await safe_edit_or_caption(
         callback.message,
-        "🗑 <b>Удаление ваших данных</b>\n\n"
-        "Будет удалено безвозвратно:\n"
-        "• все ваши объявления из базы и <b>посты из каналов</b>\n"
-        "• подписки на ключевые слова\n"
-        "• запись профиля (включая галочку верификации)\n\n"
-        "История платежей остаётся у Telegram — бот её не хранит.\n\nПродолжить?",
+        "🗑 <b>Удаление ваших данных</b>\n\nБудет удалено безвозвратно:\n"
+        "• все объявления из базы и <b>посты из каналов</b>\n"
+        "• подписки и избранное\n• профиль (включая верификацию и баланс постов)\n\n"
+        "История платежей остаётся у Telegram.\n\nПродолжить?",
         InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="⚠️ Да, удалить всё", callback_data="forget_yes")],
             [InlineKeyboardButton(text="↩️ Отмена", callback_data="profile")]]))
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "forget_yes")
@@ -2445,15 +2968,15 @@ async def forget_yes(callback: types.CallbackQuery, state: FSMContext):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("DELETE FROM listings WHERE user_id=?", (uid,))
         await db.execute("DELETE FROM subscriptions WHERE user_id=?", (uid,))
+        await db.execute("DELETE FROM favorites WHERE user_id=?", (uid,))
         await db.execute("DELETE FROM users WHERE user_id=?", (uid,))
         await db.commit()
     await state.clear()
-    await audit(f"🗑 Пользователь <code>{uid}</code> удалил данные. Постов удалено: {removed}")
-    await safe_edit_or_caption(
-        callback.message,
-        f"✅ Данные удалены.\nПостов в каналах удалено: {removed}\n\n"
-        "Если снова захотите пользоваться ботом — нажмите /start.", main_menu_kb())
-    await callback.answer("Удалено")
+    await audit(f"🗑 Пользователь <code>{uid}</code> удалил данные. Постов: {removed}")
+    await safe_edit_or_caption(callback.message,
+                               f"✅ Данные удалены.\nПостов в каналах удалено: {removed}\n\n"
+                               "Если снова захотите — /start.", main_menu_kb())
+    await safe_answer(callback, "Удалено")
 
 
 # ---------- ПОДПИСКИ ----------
@@ -2461,19 +2984,18 @@ async def forget_yes(callback: types.CallbackQuery, state: FSMContext):
 async def cb_subs_menu(callback: types.CallbackQuery):
     await safe_edit_or_caption(callback.message,
                                "🔔 <b>Подписки на новые объявления</b>\n\n"
-                               "Работают по всем разделам: Электроника, Одежда, Искусство.",
-                               subscriptions_menu_kb())
-    await callback.answer()
+                               "Работают по всем разделам.", subscriptions_menu_kb())
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "sub_add")
 async def cb_sub_add(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(AdForm.waiting_for_subscription_keyword)
     await safe_edit_or_caption(
-        callback.message, "Введите ключевое слово для подписки (например, «iPhone 13» или «Пуховик»):",
+        callback.message, "Введите ключевое слово (например, «iPhone 13» или «Пуховик»):",
         InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="↩️ Назад", callback_data="subs_menu")]]))
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.message(AdForm.waiting_for_subscription_keyword, TextAnswer())
@@ -2517,13 +3039,14 @@ async def cb_sub_list(callback: types.CallbackQuery):
                                    InlineKeyboardMarkup(inline_keyboard=[
                                        [InlineKeyboardButton(text="➕ Добавить", callback_data="sub_add")],
                                        [InlineKeyboardButton(text="↩️ Назад", callback_data="subs_menu")]]))
-        await callback.answer()
+        await safe_answer(callback)
         return
-    kb = [[InlineKeyboardButton(text=f"❌ {s['keyword']}", callback_data=f"sub_del_{s['id']}")] for s in subs]
+    kb = [[InlineKeyboardButton(text=f"❌ {s['keyword']}", callback_data=f"sub_del_{s['id']}")]
+          for s in subs]
     kb.append([InlineKeyboardButton(text="↩️ Назад", callback_data="subs_menu")])
     await safe_edit_or_caption(callback.message, "📋 Ваши подписки. Нажмите, чтобы удалить:",
                                InlineKeyboardMarkup(inline_keyboard=kb))
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data.startswith("sub_del_"))
@@ -2531,13 +3054,13 @@ async def cb_sub_del(callback: types.CallbackQuery):
     try:
         sub_id = int(callback.data.split("_")[2])
     except (IndexError, ValueError):
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("DELETE FROM subscriptions WHERE id=? AND user_id=?",
                          (sub_id, callback.from_user.id))
         await db.commit()
-    await callback.answer("Удалено")
+    await safe_answer(callback, "Удалено")
     await cb_sub_list(callback)
 
 
@@ -2546,10 +3069,9 @@ async def cb_sub_del(callback: types.CallbackQuery):
 async def cb_help(callback: types.CallbackQuery):
     await safe_edit_or_caption(
         callback.message,
-        "❓ <b>Помощь</b>\n\nJustTrade публикует объявления в трёх разделах:\n"
-        "📱 Электроника → @JustTechnic\n👕 Одежда → @JstBranded\n🎨 Искусство → @JustArtsell\n"
-        "📰 Новости → @JustNovelty", help_menu_kb())
-    await callback.answer()
+        "❓ <b>Помощь</b>\n\n📱 Электроника → @JustTechnic\n👕 Одежда → @JstBranded\n"
+        "🎨 Искусство → @JustArtsell\n📰 Новости → @JustNovelty", help_menu_kb())
+    await safe_answer(callback)
 
 
 def _help_back_kb():
@@ -2561,52 +3083,46 @@ def _help_back_kb():
 async def cb_help_rules(callback: types.CallbackQuery):
     await safe_edit_or_caption(callback.message,
         "📄 <b>Правила публикации</b>\n\n"
-        "<b>Нельзя:</b> запрещённые товары, пиратские копии, животных, услуги интимного характера, "
-        "финансовые пирамиды, фото из интернета, дубли одного товара, оскорбления и спам.\n\n"
+        "<b>Нельзя:</b> запрещённые товары, пиратские копии, животных, интим-услуги, "
+        "пирамиды, фото из интернета, дубли, оскорбления и спам.\n\n"
         "<b>Обязательно:</b> реальные фото (1–10), название и описание, размер или память, "
-        "цена, город, доставка, соответствие разделу.\n\n"
-        "Нарушение правил — отказ модератора.", _help_back_kb())
-    await callback.answer()
+        "цена, город, доставка, соответствие разделу.", _help_back_kb())
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "help_howto")
 async def cb_help_howto(callback: types.CallbackQuery):
     await safe_edit_or_caption(callback.message,
         "❔ <b>Как выставить объявление</b>\n\n"
-        "1. «✅ Опубликовать» → бесплатно (24 ч) или платно (7 дней).\n"
+        "1. «✅ Опубликовать» → бесплатно (24 ч) / платно (7 дней) / пакетом.\n"
         "2. Продажа / Покупка / Обмен.\n"
-        "3. Раздел: 📱 Электроника, 👕 Одежда, 🎨 Искусство.\n"
-        "4. Категория → подкатегория (если есть).\n"
-        "5. Название товара / модель.\n"
-        "6. Размер: одежда — кнопками, искусство — текстом, техника — память ОЗУ/ПЗУ.\n"
-        "7. Описание, цена, город, доставка.\n"
-        "8. 1–10 реальных фото.\n"
-        "9. Предпросмотр → «💫 Отправка на модерацию».\n\n"
-        "Отмена в любой момент: /cancel.", _help_back_kb())
-    await callback.answer()
+        "3. Раздел → категория → подкатегория.\n"
+        "4. Название товара / модель.\n"
+        "5. Размер: одежда — кнопками, искусство — текстом, техника — память.\n"
+        "6. Описание, цена, город, доставка.\n"
+        "7. 1–10 реальных фото.\n"
+        "8. Предпросмотр → «💫 Отправка на модерацию».\n\n"
+        "Отмена: /cancel.", _help_back_kb())
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "help_reject")
 async def cb_help_reject(callback: types.CallbackQuery):
     await safe_edit_or_caption(callback.message,
         "⚠️ <b>Отказ в публикации</b>\n\nЧастые причины: фото не соответствуют товару, "
-        "неполное описание, запрещённый товар, неверный раздел, нет цены/города/размера.\n\n"
-        "Создайте объявление заново, исправив замечания.\n\n"
+        "неполное описание, запрещённый товар, неверный раздел.\n\n"
         f"Не согласны — напишите: {SUPPORT_CONTACT}.", _help_back_kb())
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "help_privacy")
 async def cb_help_privacy(callback: types.CallbackQuery):
     await safe_edit_or_caption(callback.message,
-        "🔐 <b>Ваши данные</b>\n\n"
-        "Бот хранит: ваш Telegram ID, имя/юзернейм, тексты объявлений, размеры, цену, город "
-        "и идентификаторы платежей Stars.\n\n"
-        "Бот <b>не хранит</b> данные карт и не имеет доступа к вашему аккаунту.\n\n"
-        "Удалить всё: Профиль → «🗑 Удалить мои данные». Посты в каналах будут удалены тоже.",
-        _help_back_kb())
-    await callback.answer()
-
+        "🔐 <b>Ваши данные</b>\n\nБот хранит: Telegram ID, имя/юзернейм, тексты объявлений, "
+        "размеры, цену, город, идентификаторы платежей Stars.\n\n"
+        "Бот <b>не хранит</b> данные карт.\n\n"
+        "Удалить всё: Профиль → «🗑 Удалить мои данные».", _help_back_kb())
+    await safe_answer(callback)
 # ============================================================
 #  ЧАСТЬ 4/5
 # ============================================================
@@ -2626,19 +3142,21 @@ async def cmd_stats(message: types.Message):
         promoted = await cnt("SELECT COUNT(*) FROM listings WHERE is_promoted=1")
         users = await cnt("SELECT COUNT(*) FROM users")
         blocked = await cnt("SELECT COUNT(*) FROM users WHERE blocked=1")
+        banned = await cnt("SELECT COUNT(*) FROM users WHERE banned=1")
         subs = await cnt("SELECT COUNT(*) FROM subscriptions")
         pays = await cnt("SELECT COUNT(*) FROM payments")
+        favs = await cnt("SELECT COUNT(*) FROM favorites")
         el = await cnt("SELECT COUNT(*) FROM listings WHERE status='ACTIVE' AND (section='Электроника' OR section IS NULL)")
         cl = await cnt("SELECT COUNT(*) FROM listings WHERE status='ACTIVE' AND section='Одежда'")
         ar = await cnt("SELECT COUNT(*) FROM listings WHERE status='ACTIVE' AND section='Искусство'")
         news = await cnt("SELECT COUNT(*) FROM news_drafts WHERE status='PUBLISHED'")
     await message.answer(
         f"📊 <b>Статистика JustTrade</b>\n\n"
-        f"👥 Пользователей: {users} (заблокировали: {blocked})\n"
+        f"👥 Пользователей: {users} (заблокировали: {blocked}, забанены: {banned})\n"
         f"📦 Всего объявлений: {total}\n🟢 Активных: {active}\n🕓 На модерации: {pending}\n"
         f"🔴 Проданных/снятых: {sold}\n🔥 В топе: {promoted}\n🔔 Подписок: {subs}\n"
-        f"💳 Проверенных платежей: {pays}\n📰 Новостей опубликовано: {news}\n\n"
-        f"<b>Активные по разделам:</b>\n📱 {el} | 👕 {cl} | 🎨 {ar}", parse_mode="HTML")
+        f"⭐️ Избранное: {favs}\n💳 Платежей: {pays}\n📰 Новостей: {news}\n\n"
+        f"<b>По разделам:</b>\n📱 {el} | 👕 {cl} | 🎨 {ar}", parse_mode="HTML")
 
 
 @dp.message(Command("check_ads"))
@@ -2663,12 +3181,14 @@ async def cmd_dbinfo(message: types.Message):
     if message.from_user.id != ADMIN_ID:
         return
     async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("PRAGMA table_info(listings)") as cur:
-            cols = [r[1] for r in await cur.fetchall()]
+        async with db.execute("SELECT COUNT(*) FROM listings") as cur:
+            total = (await cur.fetchone())[0]
         async with db.execute("PRAGMA integrity_check") as cur:
             integrity = (await cur.fetchone())[0]
-    await message.answer(f"Столбцы listings:\n<code>{escape_html(', '.join(cols))}</code>\n\n"
-                         f"Целостность базы: <b>{escape_html(integrity)}</b>", parse_mode="HTML")
+    size = os.path.getsize(DB_PATH) // 1024 if os.path.exists(DB_PATH) else 0
+    await message.answer(f"Объявлений в базе: <b>{total}</b>\n"
+                         f"Размер файла: {size} КБ\n"
+                         f"Целостность: <b>{escape_html(integrity)}</b>", parse_mode="HTML")
 
 
 @dp.message(Command("users"))
@@ -2679,7 +3199,7 @@ async def cmd_users(message: types.Message):
     search = parts[1].strip() if len(parts) > 1 else ""
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        sql = ("SELECT user_id, first_seen, verified, blocked FROM users "
+        sql = ("SELECT user_id, first_seen, verified, blocked, banned, post_balance FROM users "
                + ("WHERE CAST(user_id AS TEXT) LIKE ? " if search else "")
                + "ORDER BY first_seen DESC LIMIT 30")
         async with db.execute(sql, (f"%{search}%",) if search else ()) as cur:
@@ -2688,10 +3208,73 @@ async def cmd_users(message: types.Message):
         await message.answer("Пользователей не найдено.")
         return
     lines = [f"{r['user_id']} {'✅' if row_get(r,'verified',0) else '  '}"
-             f"{'🚫' if row_get(r,'blocked',0) else '  '} | "
+             f"{'🚫' if row_get(r,'blocked',0) else '  '}"
+             f"{'⛔' if row_get(r,'banned',0) else '  '} | 📦{row_get(r,'post_balance',0)} | "
              f"{(row_get(r,'first_seen','') or '—')[:10]}" for r in rows]
     await message.answer("👥 Пользователи:\n<pre>" + escape_html("\n".join(lines)) + "</pre>",
                          parse_mode="HTML")
+
+
+@dp.message(Command("ban"))
+async def cmd_ban(message: types.Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = (message.text or "").split(maxsplit=2)
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.answer("Использование: <code>/ban user_id [причина]</code>", parse_mode="HTML")
+        return
+    uid, reason = int(parts[1]), (parts[2].strip() if len(parts) > 2 else "нарушение правил")
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT OR IGNORE INTO users (user_id, first_seen) VALUES (?, ?)",
+                         (uid, datetime.now().isoformat()))
+        await db.execute("UPDATE users SET banned=1, ban_reason=? WHERE user_id=?", (reason, uid))
+        await db.commit()
+    await audit(f"⛔ Забанен <code>{uid}</code>: {escape_html(reason)}")
+    await message.answer(f"⛔ <code>{uid}</code> забанен.\nПричина: {escape_html(reason)}",
+                         parse_mode="HTML")
+    try:
+        await bot.send_message(uid, f"⛔ Аккаунт заблокирован.\nПричина: {reason}\n\n"
+                                    f"Вопросы: {SUPPORT_CONTACT}")
+    except Exception:
+        pass
+
+
+@dp.message(Command("unban"))
+async def cmd_unban(message: types.Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.answer("Использование: <code>/unban user_id</code>", parse_mode="HTML")
+        return
+    uid = int(parts[1])
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET banned=0, ban_reason=NULL WHERE user_id=?", (uid,))
+        await db.commit()
+    await audit(f"✅ Разбанен <code>{uid}</code>")
+    await message.answer(f"✅ <code>{uid}</code> разбанен.", parse_mode="HTML")
+
+
+@dp.message(Command("balance"))
+async def cmd_balance(message: types.Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = (message.text or "").split(maxsplit=2)
+    if len(parts) < 3 or not parts[1].isdigit() or not parts[2].lstrip("+-").isdigit():
+        await message.answer("Использование: <code>/balance user_id +5</code>", parse_mode="HTML")
+        return
+    uid, delta = int(parts[1]), int(parts[2])
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT OR IGNORE INTO users (user_id, first_seen) VALUES (?, ?)",
+                         (uid, datetime.now().isoformat()))
+        await db.execute("UPDATE users SET post_balance = MAX(0, post_balance + ?) WHERE user_id=?",
+                         (delta, uid))
+        await db.commit()
+        async with db.execute("SELECT post_balance FROM users WHERE user_id=?", (uid,)) as cur:
+            row = await cur.fetchone()
+            new_balance = row[0] if row else 0
+    await audit(f"📦 Баланс <code>{uid}</code>: {delta:+d} → {new_balance}")
+    await message.answer(f"📦 Баланс <code>{uid}</code>: {new_balance} постов", parse_mode="HTML")
 
 
 @dp.message(Command("send"))
@@ -2715,7 +3298,7 @@ async def cmd_send(message: types.Message):
                 await bot.send_message(target_id, parts[2].strip())
             else:
                 raise
-        await audit(f"✉️ Владелец отправил сообщение <code>{target_id}</code>")
+        await audit(f"✉️ Отправлено сообщение <code>{target_id}</code>")
         await message.answer(f"✅ Отправлено <code>{target_id}</code>", parse_mode="HTML")
     except Exception as e:
         await message.answer(f"❌ <code>{escape_html(scrub(e))}</code>", parse_mode="HTML")
@@ -2728,18 +3311,18 @@ async def cmd_broadcast(message: types.Message):
     from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
-        await message.answer("Использование: <code>/broadcast Текст</code>\n\n"
-                             "Отправляется только тем, кто не заблокировал бота.", parse_mode="HTML")
+        await message.answer("Использование: <code>/broadcast Текст</code>", parse_mode="HTML")
         return
     text = parts[1].strip()
     async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT user_id FROM users WHERE IFNULL(blocked,0)=0") as cur:
+        async with db.execute("SELECT user_id FROM users WHERE IFNULL(blocked,0)=0 "
+                              "AND IFNULL(banned,0)=0") as cur:
             users = [r[0] for r in await cur.fetchall()]
     if not users:
         await message.answer("❌ Нет получателей.")
         return
-    await audit(f"📢 Начата рассылка на {len(users)} получателей")
-    status = await message.answer(f"📢 Рассылка на {len(users)} пользователей...")
+    await audit(f"📢 Рассылка на {len(users)}")
+    status = await message.answer(f"📢 Рассылка на {len(users)}...")
     sent = failed = blocked = floods = 0
     for i, uid in enumerate(users, 1):
         try:
@@ -2774,7 +3357,7 @@ async def cmd_broadcast(message: types.Message):
                 await status.edit_text(f"📢 {i}/{len(users)}\n✅ {sent} | ❌ {failed} | 🚫 {blocked}")
             except Exception:
                 pass
-    await audit(f"📢 Рассылка завершена: ✅{sent} ❌{failed} 🚫{blocked}")
+    await audit(f"📢 Завершена: ✅{sent} ❌{failed} 🚫{blocked}")
     try:
         await status.edit_text(f"📢 <b>Рассылка завершена</b>\n\n✅ {sent}\n❌ {failed}\n"
                                f"🚫 {blocked}\n⏳ {floods}", parse_mode="HTML")
@@ -2782,7 +3365,48 @@ async def cmd_broadcast(message: types.Message):
         await message.answer(f"✅ {sent}\n❌ {failed}")
 
 
-def _cleanup_backups(keep: int = 12):
+async def daily_report():
+    now = datetime.utcnow()
+    yesterday = (now - timedelta(days=1)).isoformat()
+    async with aiosqlite.connect(DB_PATH) as db:
+        async def cnt(sql, params=()):
+            async with db.execute(sql, params) as cur:
+                return (await cur.fetchone())[0]
+        new_users = await cnt("SELECT COUNT(*) FROM users WHERE first_seen >= ?", (yesterday,))
+        new_ads = await cnt("SELECT COUNT(*) FROM listings WHERE created_at >= ?", (yesterday,))
+        approved = await cnt("SELECT COUNT(*) FROM listings WHERE created_at >= ? AND status='ACTIVE'",
+                             (yesterday,))
+        rejected = await cnt("SELECT COUNT(*) FROM listings WHERE created_at >= ? AND status='REJECTED'",
+                             (yesterday,))
+        pays_count = await cnt("SELECT COUNT(*) FROM payments WHERE created_at >= ?", (yesterday,))
+        stars_sum = await cnt("SELECT COALESCE(SUM(amount),0) FROM payments WHERE created_at >= ?",
+                              (yesterday,))
+        news_pub = await cnt("SELECT COUNT(*) FROM news_drafts WHERE created_at >= ? "
+                             "AND status='PUBLISHED'", (yesterday,))
+        promoted = await cnt("SELECT COUNT(*) FROM listings WHERE is_promoted=1 AND status='ACTIVE'")
+        total_ads = await cnt("SELECT COUNT(*) FROM listings")
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            f"📊 <b>Отчёт за {now.strftime('%d.%m.%Y')}</b>\n\n"
+            f"👥 Новых пользователей: {new_users}\n"
+            f"📦 Новых объявлений: {new_ads} (одобрено {approved}, отклонено {rejected})\n"
+            f"💳 Оплат: {pays_count} → {stars_sum}⭐️\n"
+            f"📰 Новостей: {news_pub}\n🔥 В топе: {promoted}\n\n"
+            f"Всего объявлений в базе: {total_ads}", parse_mode="HTML")
+    except Exception as e:
+        log("daily_report:", e)
+
+
+@dp.message(Command("report"))
+async def cmd_report(message: types.Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await daily_report()
+    await message.answer("✅ Отчёт отправлен выше.")
+
+
+def _cleanup_backups(keep: int = BACKUP_KEEP_LOCAL):
     try:
         files = sorted((os.path.join(BACKUP_DIR, f) for f in os.listdir(BACKUP_DIR)),
                        key=os.path.getmtime, reverse=True)
@@ -2797,21 +3421,25 @@ def _cleanup_backups(keep: int = 12):
 
 async def send_backup(target_chat: int, caption: str):
     snap = await make_snapshot()
-    enc = None
+    send_path, enc = snap, None
     try:
         if BACKUP_PASSWORD:
             if not CRYPTO_OK:
                 await bot.send_message(target_chat,
                                        "❌ Бэкап НЕ отправлен: задан BACKUP_PASSWORD, но нет "
-                                       "библиотеки cryptography. Добавьте её в requirements.txt.")
+                                       "cryptography. Добавьте её в requirements.txt.")
                 return
             enc = snap + "enc"
             encrypt_file(snap, enc, BACKUP_PASSWORD)
-            await bot.send_document(target_chat, FSInputFile(enc),
-                                    caption=caption + "\n🔐 Зашифровано (AES-GCM), файл .dbenc")
+            send_path = enc
+            caption += "\n🔐 Зашифровано (AES-GCM)"
         else:
-            await bot.send_document(target_chat, FSInputFile(snap),
-                                    caption=caption + "\n⚠️ Без шифрования. Задайте BACKUP_PASSWORD.")
+            caption += "\n⚠️ Без шифрования. Задайте BACKUP_PASSWORD."
+
+        await bot.send_document(target_chat, FSInputFile(send_path), caption=caption)
+        tg_ok = await send_backup_to_telegram(send_path, caption + "\n📌 Хранилище бэкапов")
+        if tg_ok:
+            await audit("💾 Бэкап сохранён в Telegram-хранилище")
     finally:
         for p in (snap, enc):
             if p:
@@ -2830,11 +3458,55 @@ async def cmd_backup(message: types.Message):
         await message.answer("Файл БД не найден.")
         return
     try:
-        await send_backup(ADMIN_ID, f"Бэкап базы за {datetime.now().strftime('%Y-%m-%d %H:%M')}")
-        await audit("💾 Владелец выгрузил бэкап базы")
-        await message.answer("✅ Бэкап отправлен.")
+        await send_backup(ADMIN_ID, f"Бэкап за {datetime.now():%Y-%m-%d %H:%M}")
+        ok = "и закреплён в канале-хранилище ✅" if BACKUP_CHAT_ID else "⚠️ канал не настроен"
+        await message.answer(f"✅ Бэкап отправлен {ok}\n\nПроверить: /backup_status")
     except Exception as e:
         await message.answer(f"❌ <code>{escape_html(scrub(e))}</code>", parse_mode="HTML")
+
+
+@dp.message(Command("restore_now"))
+async def cmd_restore_now(message: types.Message):
+    """Принудительное восстановление из Telegram-хранилища."""
+    if not await require_sudo(message):
+        return
+    if BACKUP_CHAT_ID is None:
+        await message.answer("❌ BACKUP_CHAT_ID не задан.")
+        return
+    status = await message.answer("📥 Скачиваю бэкап из канала…")
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT COUNT(*) FROM listings") as cur:
+            before = (await cur.fetchone())[0]
+    tmp = os.path.join(BACKUP_DIR, f"manual_{int(time.time())}.db")
+    if not await restore_from_telegram(tmp):
+        await status.edit_text("❌ Не удалось скачать бэкап. Проверьте /backup_status")
+        return
+    try:
+        async with aiosqlite.connect(tmp) as db:
+            async with db.execute("SELECT COUNT(*) FROM listings") as cur:
+                incoming = (await cur.fetchone())[0]
+        if incoming < before:
+            os.remove(tmp)
+            await status.edit_text(
+                f"🛑 Защита: в текущей базе {before} объявлений, в бэкапе {incoming}.\n"
+                "Восстановление отменено.")
+            return
+        safety = await make_snapshot()
+        for suffix in ("-wal", "-shm"):
+            try:
+                os.remove(DB_PATH + suffix)
+            except Exception:
+                pass
+        shutil.copy2(tmp, DB_PATH)
+        os.remove(tmp)
+        await init_db()
+    except Exception as e:
+        await status.edit_text(f"❌ Ошибка: {escape_html(scrub(e))}")
+        return
+    await audit(f"📥 Восстановление из Telegram: {before} → {incoming} объявлений")
+    await status.edit_text(f"✅ База восстановлена из канала.\n"
+                           f"Было: {before} → стало: {incoming}\n\n"
+                           f"Прежняя база сохранена: {safety}")
 
 
 @dp.message(Command("fix_tags"))
@@ -2866,12 +3538,11 @@ async def cmd_fix_tags(message: types.Message):
                 await status.edit_text(f"♻️ Обновляю посты: {i}/{len(ads)}")
             except Exception:
                 pass
-    await audit(f"♻️ fix_tags: обновлено {ok}, ошибок {fail}")
-    await message.answer(f"✅ Готово.\nОбновлено постов: {ok}\nОшибок: {fail}\n\n"
-                         "Хештеги и строка типа объявления приведены к текущему виду.")
+    await audit(f"♻️ fix_tags: {ok} обновлено, {fail} ошибок")
+    await message.answer(f"✅ Готово.\nОбновлено: {ok}\nОшибок: {fail}")
 
 
-# ---------- ВОССТАНОВЛЕНИЕ ----------
+# ---------- ВОССТАНОВЛЕНИЕ ИЗ ФАЙЛОВ ----------
 _restore_locks: Dict[int, asyncio.Lock] = {}
 
 
@@ -2885,7 +3556,8 @@ def _restore_lock(uid: int) -> asyncio.Lock:
 
 def restore_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Готово", callback_data="restore_done")],
+        [InlineKeyboardButton(text="📥 Из канала-хранилища", callback_data="restore_tg")],
+        [InlineKeyboardButton(text="✅ Готово (файлы)", callback_data="restore_done")],
         [InlineKeyboardButton(text="🗑 Отмена", callback_data="restore_cancel")]])
 
 
@@ -2917,7 +3589,7 @@ async def inspect_backup(path: str) -> int:
     async with aiosqlite.connect(path) as db:
         async with db.execute("PRAGMA integrity_check") as cur:
             if (await cur.fetchone())[0] != "ok":
-                raise ValueError("база повреждена (integrity_check)")
+                raise ValueError("база повреждена")
         if not await _has_table(db, "listings"):
             raise ValueError("нет таблицы listings")
         async with db.execute("SELECT COUNT(*) FROM listings") as cur:
@@ -2930,8 +3602,7 @@ async def merge_backup(path: str) -> dict:
         await db.execute("ATTACH DATABASE ? AS src", (path,))
         try:
             if await _has_table(db, "listings", "src"):
-                main_c = await _cols(db, "listings")
-                src_c = await _cols(db, "listings", "src")
+                main_c, src_c = await _cols(db, "listings"), await _cols(db, "listings", "src")
                 use = [c for c in main_c if c in src_c and c != "id" and SAFE_COL.match(c)]
                 if use:
                     sig = [c for c in ("user_id", "created_at", "model") if c in use] or use
@@ -2956,11 +3627,15 @@ async def merge_backup(path: str) -> dict:
                     if "verified" in uc:
                         await db.execute("UPDATE main.users SET verified=1 WHERE user_id IN "
                                          "(SELECT user_id FROM src.users WHERE verified=1)")
+                    if "post_balance" in uc:
+                        await db.execute(
+                            "UPDATE main.users SET post_balance = MAX(post_balance, "
+                            "IFNULL((SELECT s.post_balance FROM src.users s "
+                            "WHERE s.user_id = main.users.user_id), 0))")
                     async with db.execute("SELECT COUNT(*) FROM main.users") as cur:
                         added["users"] = (await cur.fetchone())[0] - before
             if await _has_table(db, "subscriptions", "src"):
-                mc = await _cols(db, "subscriptions")
-                sc_src = await _cols(db, "subscriptions", "src")
+                mc, sc_src = await _cols(db, "subscriptions"), await _cols(db, "subscriptions", "src")
                 sc = [c for c in ("user_id", "keyword", "created_at") if c in mc and c in sc_src]
                 if "user_id" in sc and "keyword" in sc:
                     async with db.execute("SELECT COUNT(*) FROM main.subscriptions") as cur:
@@ -2989,11 +3664,45 @@ async def restore_db(message: types.Message, state: FSMContext):
     await state.set_state(AdForm.waiting_for_restore_db)
     await state.update_data(restore_files=[])
     await message.answer(
-        f"📁 Пришлите файлы баз — можно <b>несколько подряд</b>, до {RESTORE_MAX_FILES} шт., "
-        f"каждый до {RESTORE_MAX_MB} МБ.\n\n"
-        "Форматы: <code>.db</code> и <code>.dbenc</code> (зашифрованный).\n\n"
-        "Когда отправите все — «✅ Готово» → 🧩 объединить или ♻️ заменить.",
+        "📥 <b>Восстановление базы</b>\n\n"
+        "<b>Способ 1:</b> «📥 Из канала-хранилища» — автоматически, если настроен BACKUP_CHAT_ID.\n\n"
+        f"<b>Способ 2:</b> пришлите файлы (.db / .dbenc), до {RESTORE_MAX_FILES} шт., "
+        f"до {RESTORE_MAX_MB} МБ каждый → «✅ Готово».",
         reply_markup=restore_kb(), parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "restore_tg", AdForm.waiting_for_restore_db)
+async def restore_tg_cb(callback: types.CallbackQuery, state: FSMContext):
+    if not is_sudo(callback.from_user.id):
+        await safe_answer(callback, "Сессия /sudo истекла.", show_alert=True)
+        return
+    if BACKUP_CHAT_ID is None:
+        await safe_answer(callback, "BACKUP_CHAT_ID не задан в Render.", show_alert=True)
+        return
+    await safe_edit_or_caption(callback.message, "📥 Скачиваю из канала…")
+    tmp = os.path.join(BACKUP_DIR, f"tg_{int(time.time())}.db")
+    if not await restore_from_telegram(tmp):
+        await safe_edit_or_caption(callback.message,
+                                   "❌ Не удалось. Проверьте /backup_status", main_menu_kb())
+        await state.clear()
+        await safe_answer(callback)
+        return
+    try:
+        count = await inspect_backup(tmp)
+    except Exception as e:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        await safe_edit_or_caption(callback.message, f"❌ {escape_html(scrub(e))}", main_menu_kb())
+        await state.clear()
+        await safe_answer(callback)
+        return
+    await state.update_data(restore_files=[{"path": tmp, "name": "telegram_backup.db", "count": count}])
+    await safe_edit_or_caption(callback.message,
+                               f"📥 Из канала получен бэкап: {count} объявлений.\n\nЧто сделать?",
+                               restore_action_kb())
+    await safe_answer(callback)
 
 
 @dp.message(AdForm.waiting_for_restore_db, F.document)
@@ -3009,7 +3718,7 @@ async def process_restore_file(message: types.Message, state: FSMContext):
         await message.answer("❌ Нужен файл базы: .db / .db3 / .sqlite / .dbenc")
         return
     if (doc.file_size or 0) > RESTORE_MAX_MB * 1024 * 1024:
-        await message.answer(f"❌ Файл больше {RESTORE_MAX_MB} МБ — Telegram не даст его скачать.")
+        await message.answer(f"❌ Файл больше {RESTORE_MAX_MB} МБ.")
         return
     async with _restore_lock(message.from_user.id):
         files = list((await state.get_data()).get("restore_files") or [])
@@ -3025,7 +3734,7 @@ async def process_restore_file(message: types.Message, state: FSMContext):
             await bot.download_file(tg_file.file_path, raw)
             if is_enc:
                 if not (CRYPTO_OK and BACKUP_PASSWORD):
-                    raise ValueError("нужен BACKUP_PASSWORD и библиотека cryptography")
+                    raise ValueError("нужен BACKUP_PASSWORD и cryptography")
                 decrypt_file(raw, path, BACKUP_PASSWORD)
                 os.remove(raw)
             count = await inspect_backup(path)
@@ -3035,18 +3744,18 @@ async def process_restore_file(message: types.Message, state: FSMContext):
                     os.remove(p)
                 except Exception:
                     pass
-            await message.answer(f"❌ «{escape_html(name)}» не подходит: {escape_html(scrub(e))}",
+            await message.answer(f"❌ «{escape_html(name)}»: {escape_html(scrub(e))}",
                                  parse_mode="HTML")
             return
         files.append({"path": path, "name": name, "count": count})
         await state.update_data(restore_files=files)
-    await message.answer(f"📥 Принято: {name}\nОбъявлений в файле: {count}\n"
-                         f"Всего файлов: {len(files)} из {RESTORE_MAX_FILES}", reply_markup=restore_kb())
+    await message.answer(f"📥 Принято: {name}\nОбъявлений: {count}\n"
+                         f"Всего файлов: {len(files)}/{RESTORE_MAX_FILES}", reply_markup=restore_kb())
 
 
 @dp.message(AdForm.waiting_for_restore_db, TextAnswer())
 async def restore_waiting_text(message: types.Message):
-    await message.answer("Пришлите файлы базы как ДОКУМЕНТ или нажмите «✅ Готово».",
+    await message.answer("Пришлите файлы базы как ДОКУМЕНТ или выберите способ.",
                          reply_markup=restore_kb())
 
 
@@ -3054,26 +3763,26 @@ async def restore_waiting_text(message: types.Message):
 async def restore_done(callback: types.CallbackQuery, state: FSMContext):
     files = (await state.get_data()).get("restore_files") or []
     if not files:
-        await callback.answer("Сначала пришлите хотя бы один файл", show_alert=True)
+        await safe_answer(callback, "Сначала пришлите файл", show_alert=True)
         return
     lines = "\n".join(f"{i}. {f['name']} — {f['count']} объявл." for i, f in enumerate(files, 1))
     await safe_edit_or_caption(callback.message,
                                f"📦 Файлов: {len(files)}\n"
-                               f"Объявлений в них: {sum(f['count'] for f in files)}\n\n{lines}\n\n"
+                               f"Объявлений: {sum(f['count'] for f in files)}\n\n{lines}\n\n"
                                "Что сделать?", restore_action_kb())
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "restore_merge", AdForm.waiting_for_restore_db)
 async def restore_merge(callback: types.CallbackQuery, state: FSMContext):
     if not is_sudo(callback.from_user.id):
-        await callback.answer("Сессия /sudo истекла. Повторите /restore", show_alert=True)
+        await safe_answer(callback, "Сессия /sudo истекла.", show_alert=True)
         return
     files = (await state.get_data()).get("restore_files") or []
     if not files:
-        await callback.answer("Файлов нет.", show_alert=True)
+        await safe_answer(callback, "Файлов нет.", show_alert=True)
         return
-    await safe_edit_or_caption(callback.message, "🧩 Объединяю, подождите…")
+    await safe_edit_or_caption(callback.message, "🧩 Объединяю…")
     total = {"listings": 0, "users": 0, "subscriptions": 0}
     lines = []
     for f in files:
@@ -3081,8 +3790,7 @@ async def restore_merge(callback: types.CallbackQuery, state: FSMContext):
             res = await merge_backup(f["path"])
             for k in total:
                 total[k] += res[k]
-            lines.append(f"✅ {f['name']}: +{res['listings']} объявл., +{res['users']} польз., "
-                         f"+{res['subscriptions']} подписок")
+            lines.append(f"✅ {f['name']}: +{res['listings']} объявл., +{res['users']} польз.")
         except Exception as e:
             lines.append(f"❌ {f['name']}: {scrub(e)}")
         try:
@@ -3093,23 +3801,23 @@ async def restore_merge(callback: types.CallbackQuery, state: FSMContext):
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT COUNT(*) FROM listings") as cur:
             cnt = (await cur.fetchone())[0]
-    await audit(f"📥 Объединение бэкапов: +{total['listings']} объявлений. Всего: {cnt}")
+    await audit(f"📥 Объединение: +{total['listings']}. Всего: {cnt}")
     await safe_edit_or_caption(callback.message,
-                               "🧩 Объединение завершено\n\n" + "\n".join(lines) +
-                               f"\n\nИтого: +{total['listings']} объявлений, +{total['users']} пользователей, "
-                               f"+{total['subscriptions']} подписок.\nВ базе сейчас: {cnt}\n\n"
-                               "Дубли пропущены, ничего не удалено.", main_menu_kb())
-    await callback.answer("Готово")
+                               "🧩 Готово\n\n" + "\n".join(lines) +
+                               f"\n\nИтого: +{total['listings']} объявлений, +{total['users']} польз.\n"
+                               f"В базе сейчас: {cnt}\n\nДубли пропущены, ничего не удалено.",
+                               main_menu_kb())
+    await safe_answer(callback, "Готово")
 
 
 @dp.callback_query(F.data == "restore_replace", AdForm.waiting_for_restore_db)
 async def restore_replace(callback: types.CallbackQuery, state: FSMContext):
     if not is_sudo(callback.from_user.id):
-        await callback.answer("Сессия /sudo истекла. Повторите /restore", show_alert=True)
+        await safe_answer(callback, "Сессия /sudo истекла.", show_alert=True)
         return
     files = (await state.get_data()).get("restore_files") or []
     if not files:
-        await callback.answer("Файлов нет.", show_alert=True)
+        await safe_answer(callback, "Файлов нет.", show_alert=True)
         return
     best = max(files, key=lambda f: f["count"])
     await safe_edit_or_caption(callback.message, f"♻️ Заменяю базой {best['name']}…")
@@ -3120,9 +3828,9 @@ async def restore_replace(callback: types.CallbackQuery, state: FSMContext):
         if current > best["count"]:
             await safe_edit_or_caption(
                 callback.message,
-                f"🛑 Защита: в текущей базе {current} объявлений, а в файле только {best['count']}.\n\n"
-                "Замена отменена. Используйте «🧩 Объединить все».", main_menu_kb())
-            await callback.answer()
+                f"🛑 Защита: в текущей базе {current}, в файле {best['count']}.\n\n"
+                "Замена отменена. Используйте «🧩 Объединить».", main_menu_kb())
+            await safe_answer(callback)
             return
         safety = await make_snapshot()
         for suffix in ("-wal", "-shm"):
@@ -3136,9 +3844,8 @@ async def restore_replace(callback: types.CallbackQuery, state: FSMContext):
             async with db.execute("SELECT COUNT(*) FROM listings") as cur:
                 cnt = (await cur.fetchone())[0]
     except Exception as e:
-        await safe_edit_or_caption(callback.message,
-                                   f"❌ Ошибка замены: {escape_html(scrub(e))}", main_menu_kb())
-        await callback.answer()
+        await safe_edit_or_caption(callback.message, f"❌ {escape_html(scrub(e))}", main_menu_kb())
+        await safe_answer(callback)
         return
     for f in files:
         try:
@@ -3146,11 +3853,11 @@ async def restore_replace(callback: types.CallbackQuery, state: FSMContext):
         except Exception:
             pass
     await state.clear()
-    await audit(f"♻️ База заменена файлом {escape_html(best['name'])}. Объявлений: {cnt}")
+    await audit(f"♻️ База заменена: {escape_html(best['name'])}. Объявлений: {cnt}")
     await safe_edit_or_caption(callback.message,
-                               f"✅ База заменена файлом {best['name']}\nОбъявлений: {cnt}\n\n"
-                               f"Прежняя база сохранена: {safety}", main_menu_kb())
-    await callback.answer("Готово")
+                               f"✅ База заменена\nОбъявлений: {cnt}\n\n"
+                               f"Прежняя сохранена: {safety}", main_menu_kb())
+    await safe_answer(callback, "Готово")
 
 
 @dp.callback_query(F.data == "restore_cancel")
@@ -3161,8 +3868,8 @@ async def restore_cancel(callback: types.CallbackQuery, state: FSMContext):
         except Exception:
             pass
     await state.clear()
-    await safe_edit_or_caption(callback.message, "🗑 Восстановление отменено.", main_menu_kb())
-    await callback.answer()
+    await safe_edit_or_caption(callback.message, "🗑 Отменено.", main_menu_kb())
+    await safe_answer(callback)
 
 
 # ---------- УБОРКА В ЧАТЕ ----------
@@ -3174,8 +3881,7 @@ async def cmd_chat_clean(message: types.Message):
         m = await bot.send_message(FLEA_CHAT, "⌨️",
                                    reply_markup=ReplyKeyboardRemove(selective=False),
                                    disable_notification=True)
-        await message.answer(f"✅ Клавиатура снята. Служебное сообщение id={m.message_id} оставлено — "
-                             "не удаляйте его, иначе кнопки вернутся.")
+        await message.answer(f"✅ Клавиатура снята. Сообщение id={m.message_id} оставлено.")
     except Exception as e:
         await message.answer(f"❌ <code>{escape_html(scrub(e))}</code>", parse_mode="HTML")
 
@@ -3187,8 +3893,7 @@ async def cmd_chat_reset(message: types.Message):
     try:
         chat = await bot.get_chat(FLEA_CHAT)
     except Exception as e:
-        await message.answer(f"❌ Не могу получить чат {FLEA_CHAT}: {escape_html(scrub(e))}",
-                             parse_mode="HTML")
+        await message.answer(f"❌ {escape_html(scrub(e))}", parse_mode="HTML")
         return
     report = [f"Чат: {chat.title}\nid: {chat.id}\n"]
     keep = "keep" in (message.text or "").lower()
@@ -3201,9 +3906,9 @@ async def cmd_chat_reset(message: types.Message):
                 await bot.delete_message(chat.id, m.message_id)
                 report.append("✅ Клавиатура снята (сообщение удалено)")
             except Exception:
-                report.append(f"✅ Клавиатура снята, id={m.message_id} удалить не удалось")
+                report.append(f"✅ Клавиатура снята, id={m.message_id}")
         else:
-            report.append(f"✅ Клавиатура снята, сообщение id={m.message_id} оставлено")
+            report.append(f"✅ Клавиатура снята, id={m.message_id} оставлено")
     except Exception as e:
         report.append(f"❌ Клавиатура: {scrub(e)}")
     for scope in (BotCommandScopeChat(chat_id=chat.id), BotCommandScopeAllGroupChats(),
@@ -3241,7 +3946,7 @@ async def cmd_chat_del(message: types.Message):
         return
     try:
         await bot.delete_message(chat_id=FLEA_CHAT, message_id=int(parts[1]))
-        await audit(f"🗑 Удалено сообщение {parts[1]} в чате")
+        await audit(f"🗑 Удалено сообщение {parts[1]}")
         await message.answer("✅ Удалено.")
     except Exception as e:
         await message.answer(f"❌ <code>{escape_html(scrub(e))}</code>", parse_mode="HTML")
@@ -3252,7 +3957,7 @@ async def cmd_reload_menu(message: types.Message):
     if message.from_user.id != ADMIN_ID:
         return
     await setup_bot_commands()
-    await message.answer("✅ Меню команд обновлено.")
+    await message.answer("✅ Меню обновлено.")
 
 
 @dp.callback_query(F.data.startswith("renew_"))
@@ -3260,24 +3965,43 @@ async def renew_cb(callback: types.CallbackQuery, state: FSMContext):
     try:
         lot_id = int(callback.data.split("_")[1])
     except (IndexError, ValueError):
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM listings WHERE id=? AND user_id=?",
                               (lot_id, callback.from_user.id)) as cur:
             ad = await cur.fetchone()
+        async with db.execute("SELECT post_balance FROM users WHERE user_id=?",
+                              (callback.from_user.id,)) as cur:
+            row = await cur.fetchone()
+            balance = row[0] if row else 0
     if not ad:
-        await callback.answer("Объявление не найдено.", show_alert=True)
+        await safe_answer(callback, "Объявление не найдено.", show_alert=True)
+        return
+    if balance > 0:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE users SET post_balance = post_balance - 1 WHERE user_id=?",
+                             (callback.from_user.id,))
+            caption = await rebuild_caption(ad, status="АКТУАЛЬНО")
+            new_expires = (datetime.now() + timedelta(days=7)).isoformat()
+            await db.execute("UPDATE listings SET status='ACTIVE', is_trial=0, expires_at=?, "
+                             "full_caption=? WHERE id=?", (new_expires, caption, lot_id))
+            await db.commit()
+        await safe_edit_or_caption(callback.message,
+                                   f"✅ Продлено на 7 дней из пакета.\nОстаток: {balance - 1} постов.",
+                                   main_menu_kb())
+        await safe_answer(callback)
         return
     await state.update_data(paid_context="renew", renew_lot_id=lot_id, donatepay_pending=False)
     await safe_edit_or_caption(callback.message,
-                               "Объявление будет выставлено на 7 дней.\n\nВыберите способ оплаты:",
+                               "Продление на 7 дней.\n\nВыберите способ оплаты:",
                                InlineKeyboardMarkup(inline_keyboard=[
                                    [InlineKeyboardButton(text="25⭐️", callback_data="pay_stars")],
                                    [InlineKeyboardButton(text="25💸", callback_data="pay_donatepay")],
+                                   [InlineKeyboardButton(text="📦 Купить пакет", callback_data="pub_package")],
                                    [InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")]]))
-    await callback.answer()
+    await safe_answer(callback)
 
 
 def _safe_lot_id(pl: str) -> int:
@@ -3297,23 +4021,22 @@ async def on_successful_payment(message: Message, state: FSMContext):
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT 1 FROM payments WHERE charge_id=?", (charge_id,)) as cur:
             if await cur.fetchone():
-                log("duplicate charge, skip:", charge_id)
+                log("duplicate charge, skip")
                 return
 
     owns = (payload in (f"pub_{user_id}", f"verify_{user_id}")
             or re.fullmatch(rf"renew_\d+_{user_id}", payload)
-            or re.fullmatch(rf"promote_\d+_{user_id}", payload))
+            or re.fullmatch(rf"promote_\d+_{user_id}", payload)
+            or re.fullmatch(rf"pkg_\d+_{user_id}", payload))
     if not owns:
         await flag_suspicious("чужой payload")
-        await audit(f"🚨 <b>Чужой payload</b>\nUser: <code>{user_id}</code>\n"
-                    f"Payload: <code>{escape_html(payload)}</code>\nУслуга НЕ выдана.")
+        await audit(f"🚨 Чужой payload: <code>{user_id}</code> / <code>{escape_html(payload)}</code>")
         return
 
-    verified_tx = False
-    api_failed = False
+    verified_tx, api_failed = False, False
     try:
         txs = await bot.get_star_transactions(limit=100)
-        verified_tx = any(t.id == charge_id and t.amount == STARS_PRICE for t in txs.transactions)
+        verified_tx = any(t.id == charge_id for t in txs.transactions)
     except Exception as e:
         api_failed = True
         log("get_star_transactions failed:", e)
@@ -3322,18 +4045,38 @@ async def on_successful_payment(message: Message, state: FSMContext):
         await bot.send_message(ADMIN_ID,
                                f"🚨 <b>Поддельный платёж?</b>\nUser: <code>{user_id}</code>\n"
                                f"Charge: <code>{escape_html(charge_id)}</code>\n"
-                               f"Payload: <code>{escape_html(payload)}</code>\n"
-                               "Транзакция не найдена у Telegram. Услуга НЕ выдана.", parse_mode="HTML")
+                               "Не найден у Telegram. Услуга НЕ выдана.", parse_mode="HTML")
         return
 
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("INSERT OR IGNORE INTO payments (charge_id, user_id, payload, amount, created_at) "
                          "VALUES (?,?,?,?,?)",
-                         (charge_id, user_id, payload, STARS_PRICE, datetime.now().isoformat()))
+                         (charge_id, user_id, payload, payment.total_amount, datetime.now().isoformat()))
         await db.commit()
-    await audit(f"💳 Платёж принят: <code>{user_id}</code>, {STARS_PRICE}⭐️, "
-                f"<code>{escape_html(payload)}</code>"
-                + (" (API сверки недоступен)" if api_failed else ""))
+    await audit(f"💳 Платёж: <code>{user_id}</code>, {payment.total_amount}⭐️, "
+                f"<code>{escape_html(payload)}</code>")
+
+    if payload.startswith("pkg_"):
+        try:
+            parts = payload.split("_")
+            count, uid_pkg = int(parts[1]), int(parts[2])
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute("INSERT OR IGNORE INTO users (user_id, first_seen) VALUES (?,?)",
+                                 (uid_pkg, datetime.now().isoformat()))
+                await db.execute("UPDATE users SET post_balance = post_balance + ? WHERE user_id=?",
+                                 (count, uid_pkg))
+                await db.commit()
+                async with db.execute("SELECT post_balance FROM users WHERE user_id=?", (uid_pkg,)) as cur:
+                    row = await cur.fetchone()
+                    total = row[0] if row else count
+            await audit(f"📦 Пакет {count} → <code>{uid_pkg}</code>, баланс {total}")
+            await message.answer(f"✅ Оплата получена!\n\n📦 Пакет {count} постов активирован.\n"
+                                 f"Баланс: {total} постов.\n\n"
+                                 "Публикуйте — звёзды не спишутся, будет тратиться пакет.")
+        except Exception as e:
+            log("pkg payment error:", e)
+            await message.answer(f"❌ Ошибка начисления. Напишите: {SUPPORT_CONTACT}")
+        return
 
     if payload.startswith("promote_"):
         lot_id = _safe_lot_id(payload)
@@ -3343,21 +4086,21 @@ async def on_successful_payment(message: Message, state: FSMContext):
                                   (lot_id, user_id)) as cur:
                 ad = await cur.fetchone()
         if not ad:
-            await message.answer(f"Объявление не найдено, но оплата получена. {SUPPORT_CONTACT}")
+            await message.answer(f"Объявление не найдено, оплата получена. {SUPPORT_CONTACT}")
             return
         until = (datetime.now() + timedelta(days=7)).isoformat()
         caption = await rebuild_caption(ad, promoted=True)
         async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("UPDATE listings SET is_promoted=1, promoted_until=?, full_caption=? WHERE id=?",
-                             (until, caption, lot_id))
+            await db.execute("UPDATE listings SET is_promoted=1, promoted_until=?, full_caption=? "
+                             "WHERE id=?", (until, caption, lot_id))
             await db.commit()
         await pin_first_posts(ad)
-        await message.answer("✅ Оплата получена! Объявление закреплено в топе на 7 дней.")
+        await message.answer("✅ Объявление в топе на 7 дней.")
         return
 
     if payload.startswith("verify_"):
         await mark_verified(user_id)
-        await message.answer("✅ Верификация подтверждена! Галочка появилась в профиле.")
+        await message.answer("✅ Верификация подтверждена!")
         return
 
     if payload.startswith("renew_"):
@@ -3368,7 +4111,7 @@ async def on_successful_payment(message: Message, state: FSMContext):
                                   (lot_id, user_id)) as cur:
                 ad = await cur.fetchone()
         if not ad:
-            await message.answer(f"Объявление не найдено, но оплата получена. {SUPPORT_CONTACT}")
+            await message.answer(f"Объявление не найдено, оплата получена. {SUPPORT_CONTACT}")
             return
         caption = await rebuild_caption(ad, status="АКТУАЛЬНО")
         new_expires = (datetime.now() + timedelta(days=7)).isoformat()
@@ -3377,15 +4120,16 @@ async def on_successful_payment(message: Message, state: FSMContext):
                              "charge_id=?, full_caption=? WHERE id=?",
                              (new_expires, charge_id, caption, lot_id))
             await db.commit()
-        await message.answer("✅ Оплата получена! Публикация продлена на 7 дней.")
+        await message.answer("✅ Продлено на 7 дней.")
         await state.update_data(paid_context=None, renew_lot_id=None)
         return
 
     await state.update_data(is_trial=False, paid=True, charge_id=charge_id, moderation_sent=False)
     await message.answer("✅ Оплата получена!\n\n" + FORM_INTRO, reply_markup=ad_type_kb())
+# ============================================================
+#  ЧАСТЬ 5/5
+# ============================================================
 
-
-# ================== НОВОСТИ (часть 1: HTTP и картинки) ==================
 NEWS_NS = {"media": "http://search.yahoo.com/mrss/",
            "content": "http://purl.org/rss/1.0/modules/content/"}
 ATOM = "{http://www.w3.org/2005/Atom}"
@@ -3406,7 +4150,6 @@ async def news_set_enabled(flag: bool):
 
 
 async def _news_http(url: str, max_bytes: int = 3_000_000, referer: str = None):
-    """Возвращает (байты, content-type, финальный URL после редиректов)."""
     headers = {
         "User-Agent": NEWS_BROWSER_UA,
         "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
@@ -3430,7 +4173,6 @@ async def _news_http(url: str, max_bytes: int = 3_000_000, referer: str = None):
 
 
 def _news_decode_gnews(url: str) -> str:
-    """Достаёт прямой адрес статьи из base64-ссылки Google News."""
     if "news.google.com" not in url or "/articles/" not in url:
         return ""
     try:
@@ -3496,11 +4238,9 @@ def _news_img_candidates(html: str, base_url: str) -> list:
                 r'<link[^>]+rel=["\']image_src["\'][^>]+href=["\']([^"\']+)'):
         for m in re.finditer(pat, html, re.I):
             add(m.group(1))
-
     for m in re.finditer(r'"image"\s*:\s*(\[[^\]]*\]|"[^"]+"|\{[^}]*\})', html, re.I):
         for u in re.findall(r'https?://[^"\\\s]+', m.group(1)):
             add(u)
-
     for m in re.finditer(r'<img[^>]+>', html, re.I):
         tag = m.group(0)
         for attr in ("data-src", "data-lazy-src", "data-original", "data-echo", "src"):
@@ -3556,7 +4296,6 @@ async def _news_download_image(url: str, referer: str = None):
 
 
 async def _stock_image(topic: str):
-    """Ищет тематическое фото из открытых источников (Wikimedia, Openverse)."""
     for kw in TOPIC_IMAGE_KEYWORDS.get(topic, []):
         try:
             api = ("https://commons.wikimedia.org/w/api.php?action=query"
@@ -3564,8 +4303,7 @@ async def _stock_image(topic: str):
                    "&gsrnamespace=6&prop=imageinfo&iiprop=url&format=json")
             data, _, _ = await _news_http(api, max_bytes=200_000)
             js = json.loads(data.decode("utf-8", "ignore"))
-            pages = (js.get("query") or {}).get("pages") or {}
-            for pg in pages.values():
+            for pg in ((js.get("query") or {}).get("pages") or {}).values():
                 url = ((pg.get("imageinfo") or [{}])[0].get("url") or "")
                 low = url.lower()
                 if low.endswith((".svg", ".gif")) or "logo" in low:
@@ -3581,8 +4319,8 @@ async def _stock_image(topic: str):
             js = json.loads(data.decode("utf-8", "ignore"))
             results = js.get("results") or []
             if results:
-                url = results[0].get("url") or ""
-                img = await _news_download_image(url, referer="https://openverse.org/")
+                img = await _news_download_image(results[0].get("url") or "",
+                                                 referer="https://openverse.org/")
                 if img:
                     return img
         except Exception:
@@ -3597,9 +4335,6 @@ async def _news_fallback_photo(topic: str):
             row = await cur.fetchone()
     return row[0] if row else None
 
-# ============================================================
-#  ЧАСТЬ 5/5
-# ============================================================
 
 def news_caption(row, preview: bool = False) -> str:
     cfg = NEWS_TOPICS.get(row_get(row, "topic", ""), {})
@@ -3659,8 +4394,7 @@ async def news_collect(topic: str, want: int = NEWS_PER_TOPIC) -> list:
             seen_titles.add(norm)
             pool.append(it)
     pool.sort(key=lambda x: x["dt"], reverse=True)
-    picked = []
-    checked = 0
+    picked, checked = [], 0
     for it in pool:
         if len(picked) >= want or checked >= 12:
             break
@@ -3704,8 +4438,8 @@ async def news_send_draft(topic: str, item: dict):
                                    caption=caption, parse_mode="HTML", reply_markup=kb)
         file_id = msg.photo[-1].file_id
     else:
-        msg = await bot.send_photo(ADMIN_ID, photo=item["fallback"],
-                                   caption=caption, parse_mode="HTML", reply_markup=kb)
+        msg = await bot.send_photo(ADMIN_ID, photo=item["fallback"], caption=caption,
+                                   parse_mode="HTML", reply_markup=kb)
         file_id = item["fallback"]
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE news_drafts SET image_file_id=?, admin_message_id=? WHERE id=?",
@@ -3719,7 +4453,7 @@ async def news_run() -> str:
         async with db.execute("SELECT COUNT(*) FROM news_drafts WHERE status='PENDING'") as cur:
             pending = (await cur.fetchone())[0]
     if pending >= NEWS_MAX_PENDING:
-        return f"⏸ Черновиков уже {pending}. Разберите их — сбор приостановлен."
+        return f"⏸ Черновиков уже {pending}. Разберите их."
     report, no_photo = [], []
     for topic, cfg in NEWS_TOPICS.items():
         try:
@@ -3738,9 +4472,9 @@ async def news_run() -> str:
                 report.append(f"{cfg['icon']} {cfg['name']}: черновик #{did}")
             except Exception as e:
                 log("news_send_draft:", e)
-                report.append(f"{cfg['icon']} {cfg['name']}: не удалось отправить ({scrub(e)})")
+                report.append(f"{cfg['icon']} {cfg['name']}: не отправлено ({scrub(e)})")
     if no_photo:
-        report.append("\n💡 Если фото не находится — добавьте резервные снимки: /newsphoto")
+        report.append("\n💡 Добавьте резервные фото: /newsphoto")
     return "\n".join(report)
 
 
@@ -3765,54 +4499,57 @@ async def _news_get(draft_id: int):
 @dp.callback_query(F.data.startswith("news_ok_"))
 async def cb_news_ok(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Нет доступа", show_alert=True)
+        await safe_answer(callback, "Нет доступа", show_alert=True)
         return
     try:
         draft_id = int(callback.data.split("_")[2])
     except (IndexError, ValueError):
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     row = await _news_get(draft_id)
     if not row:
-        await callback.answer("Черновик не найден.", show_alert=True)
+        await safe_answer(callback, "Черновик не найден (база могла сброситься)", show_alert=True)
         return
     if row_get(row, "status") != "PENDING":
-        await callback.answer(f"Уже обработан: {row_get(row,'status')}", show_alert=True)
+        await safe_answer(callback, f"Уже обработан: {row_get(row,'status')}", show_alert=True)
         return
     try:
         sent = await bot.send_photo(NEWS_CHANNEL, photo=row["image_file_id"],
                                     caption=news_caption(row, preview=False), parse_mode="HTML")
     except Exception as e:
-        await callback.answer("Не удалось опубликовать.", show_alert=True)
-        await bot.send_message(ADMIN_ID,
-                               f"❌ Публикация новости #{draft_id} в {NEWS_CHANNEL} не удалась:\n"
-                               f"<code>{escape_html(scrub(e))}</code>\n\n"
-                               "Проверьте, что бот — админ канала с правом отправки.", parse_mode="HTML")
+        await safe_answer(callback, "Не удалось опубликовать.", show_alert=True)
+        try:
+            await bot.send_message(ADMIN_ID,
+                                   f"❌ Публикация новости #{draft_id} в {NEWS_CHANNEL}:\n"
+                                   f"<code>{escape_html(scrub(e))}</code>\n\n"
+                                   "Бот — админ канала?", parse_mode="HTML")
+        except Exception:
+            pass
         return
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE news_drafts SET status='PUBLISHED', channel_message_id=? WHERE id=?",
                          (sent.message_id, draft_id))
         await db.commit()
     link = f"https://t.me/{NEWS_CHANNEL.lstrip('@')}/{sent.message_id}"
-    await audit(f"📰 Опубликована новость #{draft_id} ({row_get(row,'topic')}) → {link}")
+    await audit(f"📰 Новость #{draft_id} → {link}")
     try:
         await callback.message.edit_caption(
             caption=news_caption(row, preview=True) + f"\n\n✅ <a href=\"{link}\">Опубликовано</a>",
             parse_mode="HTML", reply_markup=None)
     except Exception:
         pass
-    await callback.answer("Опубликовано")
+    await safe_answer(callback, "Опубликовано")
 
 
 @dp.callback_query(F.data.startswith("news_no_"))
 async def cb_news_no(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Нет доступа", show_alert=True)
+        await safe_answer(callback, "Нет доступа", show_alert=True)
         return
     try:
         draft_id = int(callback.data.split("_")[2])
     except (IndexError, ValueError):
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE news_drafts SET status='REJECTED' WHERE id=?", (draft_id,))
@@ -3821,24 +4558,23 @@ async def cb_news_no(callback: types.CallbackQuery):
         await callback.message.edit_reply_markup(reply_markup=None)
     except Exception:
         pass
-    await callback.answer("Отклонено")
+    await safe_answer(callback, "Отклонено")
 
 
 @dp.callback_query(F.data.startswith("news_more_"))
 async def cb_news_more(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Нет доступа", show_alert=True)
+        await safe_answer(callback, "Нет доступа", show_alert=True)
         return
     topic = callback.data.replace("news_more_", "", 1)
     if topic not in NEWS_TOPICS:
-        await callback.answer("Неизвестная область.", show_alert=True)
+        await safe_answer(callback, "Неизвестная область.", show_alert=True)
         return
-    await callback.answer("Ищу другую…")
+    await safe_answer(callback, "Ищу другую…")
     items = await news_collect(topic)
     if not items:
-        await bot.send_message(ADMIN_ID,
-                               f"{NEWS_TOPICS[topic]['icon']} Больше свежих новостей с фото нет. "
-                               "Попробуйте позже или добавьте резервные фото: /newsphoto")
+        await bot.send_message(ADMIN_ID, f"{NEWS_TOPICS[topic]['icon']} Свежих новостей нет. "
+                                         "Добавьте резервные фото: /newsphoto")
         return
     await news_send_draft(topic, items[0])
 
@@ -3846,24 +4582,24 @@ async def cb_news_more(callback: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("news_edit_"))
 async def cb_news_edit(callback: types.CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Нет доступа", show_alert=True)
+        await safe_answer(callback, "Нет доступа", show_alert=True)
         return
     try:
         draft_id = int(callback.data.split("_")[2])
     except (IndexError, ValueError):
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     row = await _news_get(draft_id)
     if not row or row_get(row, "status") != "PENDING":
-        await callback.answer("Черновик недоступен.", show_alert=True)
+        await safe_answer(callback, "Черновик недоступен.", show_alert=True)
         return
     await state.set_state(NewsEdit.waiting_text)
     await state.update_data(news_draft_id=draft_id)
     await callback.message.answer(
-        "✏️ <b>Правка текста</b>\n\nПришлите новый текст:\n"
-        "<b>первая строка</b> — заголовок\n<b>остальные</b> — описание (до 300 симв.)\n\n"
+        "✏️ <b>Правка текста</b>\n\n<b>первая строка</b> — заголовок\n"
+        "<b>остальные</b> — описание (до 300 симв.)\n\n"
         "Хештеги, фото и ссылку бот подставит сам. Отмена: /cancel", parse_mode="HTML")
-    await callback.answer()
+    await safe_answer(callback)
 
 
 @dp.message(NewsEdit.waiting_text, F.text, F.from_user.id == ADMIN_ID)
@@ -3871,7 +4607,7 @@ async def news_edit_text(message: types.Message, state: FSMContext):
     draft_id = (await state.get_data()).get("news_draft_id")
     raw = (message.text or "").strip()
     if not raw:
-        await message.answer("Пустой текст. Пришлите заголовок и описание.")
+        await message.answer("Пустой текст.")
         return
     parts = raw.split("\n", 1)
     title = parts[0].strip()[:NEWS_TITLE_MAX]
@@ -3882,6 +4618,9 @@ async def news_edit_text(message: types.Message, state: FSMContext):
         await db.commit()
     row = await _news_get(draft_id)
     await state.clear()
+    if not row:
+        await message.answer("❌ Черновик исчез из базы.")
+        return
     try:
         await bot.edit_message_caption(chat_id=ADMIN_ID, message_id=row_get(row, "admin_message_id"),
                                        caption=news_caption(row, preview=True), parse_mode="HTML",
@@ -3891,7 +4630,7 @@ async def news_edit_text(message: types.Message, state: FSMContext):
         await bot.send_photo(ADMIN_ID, photo=row["image_file_id"],
                              caption=news_caption(row, preview=True), parse_mode="HTML",
                              reply_markup=news_kb(draft_id, row["topic"]))
-        await message.answer("✅ Обновлённый черновик отправлен выше.")
+        await message.answer("✅ Обновлённый черновик выше.")
 
 
 def news_photo_kb():
@@ -3908,15 +4647,15 @@ async def cmd_newsphoto(message: types.Message):
     await message.answer(
         "🖼 <b>Резервные фото по темам</b>\n\n"
         "Если у новости нет своей картинки — бот возьмёт одну из этих.\n"
-        "Выберите область и пришлите фото (можно несколько по одному).\n\n"
-        "Используйте свои снимки или изображения со свободной лицензией.",
+        "Выберите область и пришлите фото.\n\n"
+        "Используйте свои снимки или свободные лицензии.",
         reply_markup=news_photo_kb(), parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("nph_"))
 async def cb_newsphoto(callback: types.CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Нет доступа", show_alert=True)
+        await safe_answer(callback, "Нет доступа", show_alert=True)
         return
     key = callback.data.replace("nph_", "", 1)
     if key == "list":
@@ -3925,24 +4664,24 @@ async def cb_newsphoto(callback: types.CallbackQuery, state: FSMContext):
             async with db.execute("SELECT * FROM news_photos ORDER BY topic, id") as cur:
                 rows = await cur.fetchall()
         if not rows:
-            await callback.message.answer("Резервных фото пока нет.", reply_markup=news_photo_kb())
-            await callback.answer()
+            await callback.message.answer("Резервных фото нет.", reply_markup=news_photo_kb())
+            await safe_answer(callback)
             return
         kb = [[InlineKeyboardButton(
             text=f"❌ {NEWS_TOPICS.get(r['topic'], {}).get('name', r['topic'])} #{r['id']}",
             callback_data=f"nphdel_{r['id']}")] for r in rows]
-        await callback.message.answer(f"🖼 Всего фото: {len(rows)}. Нажмите, чтобы удалить:",
+        await callback.message.answer(f"🖼 Всего: {len(rows)}. Нажмите, чтобы удалить:",
                                       reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
-        await callback.answer()
+        await safe_answer(callback)
         return
     if key not in NEWS_TOPICS:
-        await callback.answer("Неизвестная область.", show_alert=True)
+        await safe_answer(callback, "Неизвестная область.", show_alert=True)
         return
     await state.set_state(NewsEdit.waiting_photo)
     await state.update_data(news_photo_topic=key)
-    await callback.message.answer(f"{NEWS_TOPICS[key]['icon']} Пришлите фото для темы "
-                                  f"«{NEWS_TOPICS[key]['name']}». Можно несколько. Готово — /cancel")
-    await callback.answer()
+    await callback.message.answer(f"{NEWS_TOPICS[key]['icon']} Пришлите фото для "
+                                  f"«{NEWS_TOPICS[key]['name']}». Готово — /cancel")
+    await safe_answer(callback)
 
 
 @dp.message(NewsEdit.waiting_photo, F.photo, F.from_user.id == ADMIN_ID)
@@ -3958,23 +4697,23 @@ async def news_photo_receive(message: types.Message, state: FSMContext):
         async with db.execute("SELECT COUNT(*) FROM news_photos WHERE topic=?", (topic,)) as cur:
             cnt = (await cur.fetchone())[0]
     await message.answer(f"✅ Сохранено. Фото для «{NEWS_TOPICS[topic]['name']}»: {cnt}\n"
-                         "Можно прислать ещё или /cancel")
+                         "Можно ещё или /cancel")
 
 
 @dp.callback_query(F.data.startswith("nphdel_"))
 async def cb_newsphoto_del(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Нет доступа", show_alert=True)
+        await safe_answer(callback, "Нет доступа", show_alert=True)
         return
     try:
         pid = int(callback.data.split("_")[1])
     except (IndexError, ValueError):
-        await callback.answer("Некорректные данные.", show_alert=True)
+        await safe_answer(callback, "Некорректные данные.", show_alert=True)
         return
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("DELETE FROM news_photos WHERE id=?", (pid,))
         await db.commit()
-    await callback.answer("Удалено")
+    await safe_answer(callback, "Удалено")
 
 
 @dp.message(Command("news"))
@@ -3994,8 +4733,7 @@ async def cmd_news_on(message: types.Message):
     if message.from_user.id != ADMIN_ID:
         return
     await news_set_enabled(True)
-    await message.answer(f"🟢 Автосбор включён: каждые {NEWS_INTERVAL // 60} мин, "
-                         f"по {NEWS_PER_TOPIC} новости на область → {NEWS_CHANNEL}")
+    await message.answer(f"🟢 Автосбор: каждые {NEWS_INTERVAL // 60} мин → {NEWS_CHANNEL}")
 
 
 @dp.message(Command("news_off"))
@@ -4003,7 +4741,7 @@ async def cmd_news_off(message: types.Message):
     if message.from_user.id != ADMIN_ID:
         return
     await news_set_enabled(False)
-    await message.answer("🔴 Автосбор выключен. Разовый сбор: /news")
+    await message.answer("🔴 Автосбор выключен. Разовый: /news")
 
 
 @dp.message(Command("news_check"))
@@ -4053,9 +4791,9 @@ async def cmd_news_stats(message: types.Message):
     await message.answer(
         f"📰 <b>Новости</b>\n\nКанал: {NEWS_CHANNEL}\n"
         f"Автосбор: {'🟢 вкл' if await news_enabled() else '🔴 выкл'}\n"
-        f"Интервал: {NEWS_INTERVAL // 60} мин · по {NEWS_PER_TOPIC} на область\n\n"
+        f"Интервал: {NEWS_INTERVAL // 60} мин\n\n"
         f"🕓 Ждут решения: {pend}\n✅ Опубликовано: {pub}\n❌ Отклонено: {rej}\n"
-        f"🧠 Всего просмотрено: {seen}", parse_mode="HTML")
+        f"🧠 Просмотрено: {seen}", parse_mode="HTML")
 
 
 @dp.message(Command("news_img"))
@@ -4064,8 +4802,7 @@ async def cmd_news_img(message: types.Message):
         return
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) < 2:
-        await message.answer("Использование: <code>/news_img ссылка_на_статью</code>",
-                             parse_mode="HTML")
+        await message.answer("Использование: <code>/news_img ссылка</code>", parse_mode="HTML")
         return
     status = await message.answer("🔎 Ищу картинку…")
     page = await _news_resolve_url(parts[1].strip())
@@ -4084,9 +4821,9 @@ async def cmd_news_img(message: types.Message):
         await message.answer("\n".join(lines)[:4000])
     if got:
         await message.answer_photo(photo=BufferedInputFile(got, filename="test.jpg"),
-                                   caption="✅ Вот эту картинку бот поставит в пост")
+                                   caption="✅ Эту картинку бот поставит в пост")
     else:
-        await message.answer("❌ Подходящей картинки нет — сайт закрыт или формат не поддержан.")
+        await message.answer("❌ Подходящей картинки нет.")
 
 
 @dp.message(Command("news_reset"))
@@ -4096,10 +4833,8 @@ async def cmd_news_reset(message: types.Message):
     parts = (message.text or "").split(maxsplit=1)
     topic = parts[1].strip() if len(parts) > 1 else ""
     if topic not in NEWS_TOPICS and topic != "all":
-        await message.answer(
-            "Использование: <code>/news_reset tech | fashion | art | world | all</code>\n\n"
-            "Сбрасывает отметки «просмотрено», чтобы новости собрались заново.\n"
-            "Объявления и платежи не затрагиваются.", parse_mode="HTML")
+        await message.answer("Использование: <code>/news_reset tech|fashion|art|world|all</code>",
+                             parse_mode="HTML")
         return
     async with aiosqlite.connect(DB_PATH) as db:
         if topic == "all":
@@ -4108,8 +4843,8 @@ async def cmd_news_reset(message: types.Message):
             cur = await db.execute("DELETE FROM news_seen WHERE topic=?", (topic,))
         n = cur.rowcount
         await db.commit()
-    await audit(f"♻️ Сброс отметок новостей: {topic}, {n} шт.")
-    await message.answer(f"♻️ Сброшено отметок: {n}\nТеперь выполните /news")
+    await audit(f"♻️ Сброс отметок новостей: {topic}, {n}")
+    await message.answer(f"♻️ Сброшено: {n}\nТеперь /news")
 
 
 # ================== RSS ==================
@@ -4118,8 +4853,7 @@ def _news_clean_html(raw: str) -> str:
         return ""
     txt = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", raw)
     txt = re.sub(r"(?s)<[^>]+>", " ", txt)
-    txt = _htmlmod.unescape(txt)
-    return re.sub(r"\s+", " ", txt).strip()
+    return re.sub(r"\s+", " ", _htmlmod.unescape(txt)).strip()
 
 
 def _news_first_img(raw: str) -> str:
@@ -4223,11 +4957,10 @@ async def expire_loop():
                 try:
                     await bot.send_message(
                         ad["user_id"],
-                        f"У вашего объявления «{row_get(ad,'model','')}» кончился срок публикации. "
-                        "Продлить на 7 дней?",
+                        f"У объявления «{row_get(ad,'model','')}» кончился срок. Продлить на 7 дней?",
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                             [InlineKeyboardButton(text="💸 Продлить", callback_data=f"renew_{ad['id']}")],
-                            [InlineKeyboardButton(text="🏡 В главное меню", callback_data="main_menu")]]))
+                            [InlineKeyboardButton(text="🏡 В меню", callback_data="main_menu")]]))
                 except Exception as e:
                     log("expire notify:", e)
         except Exception as e:
@@ -4254,8 +4987,7 @@ async def unpin_loop():
                 await unpin_first_posts(ad)
                 try:
                     await bot.send_message(ad["user_id"],
-                                           f"⏰ Срок закрепа «{row_get(ad,'model','')}» истёк. "
-                                           "Пометка 🔥 ТОП убрана.")
+                                           f"⏰ Закреп «{row_get(ad,'model','')}» истёк.")
                 except Exception:
                     pass
         except Exception as e:
@@ -4264,13 +4996,32 @@ async def unpin_loop():
 
 
 async def backup_loop():
+    """Каждые 30 минут — бэкап в канал-хранилище (без спама в личку)."""
+    await asyncio.sleep(120)
     while True:
-        await asyncio.sleep(3600)
         try:
-            if os.path.exists(DB_PATH):
-                await send_backup(ADMIN_ID, f"Автобэкап за {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+            if os.path.exists(DB_PATH) and BACKUP_CHAT_ID:
+                snap = await make_snapshot()
+                send_path, enc = snap, None
+                try:
+                    caption = f"Автобэкап {datetime.now():%Y-%m-%d %H:%M}"
+                    if BACKUP_PASSWORD and CRYPTO_OK:
+                        enc = snap + "enc"
+                        encrypt_file(snap, enc, BACKUP_PASSWORD)
+                        send_path = enc
+                        caption += "\n🔐 AES-GCM"
+                    await send_backup_to_telegram(send_path, caption)
+                finally:
+                    for p in (snap, enc):
+                        if p:
+                            try:
+                                os.remove(p)
+                            except Exception:
+                                pass
+                    _cleanup_backups()
         except Exception as e:
             log("backup_loop:", e)
+        await asyncio.sleep(1800)
 
 
 async def watchdog_loop():
@@ -4281,10 +5032,9 @@ async def watchdog_loop():
                 async with db.execute("PRAGMA quick_check") as cur:
                     res = (await cur.fetchone())[0]
             if res != "ok":
-                await bot.send_message(
-                    ADMIN_ID,
-                    f"🚨 <b>База повреждена!</b>\n<code>{escape_html(res)}</code>\n\n"
-                    "Сделайте /backup и восстановите из последней копии.", parse_mode="HTML")
+                await bot.send_message(ADMIN_ID,
+                                       f"🚨 <b>База повреждена!</b>\n<code>{escape_html(res)}</code>\n\n"
+                                       "Выполните /sudo PIN → /restore_now", parse_mode="HTML")
             base_url = _env("RENDER_EXTERNAL_URL")
             if not base_url:
                 continue
@@ -4292,58 +5042,77 @@ async def watchdog_loop():
             info = await bot.get_webhook_info()
             if info.url != want:
                 await bot.set_webhook(want, secret_token=WEBHOOK_SECRET)
-                await bot.send_message(
-                    ADMIN_ID,
-                    "🚨 <b>Вебхук был изменён или удалён!</b>\n"
-                    f"Было: <code>{escape_html(scrub(info.url or '—'))}</code>\n"
-                    "Восстановлен. Если это не вы — немедленно смените токен в BotFather.",
-                    parse_mode="HTML")
-                await audit("🚨 Вебхук был изменён извне и восстановлен")
+                await bot.send_message(ADMIN_ID,
+                                       "🚨 <b>Вебхук был изменён!</b>\nВосстановлен. "
+                                       "Если это не вы — смените токен в BotFather.",
+                                       parse_mode="HTML")
+                await audit("🚨 Вебхук восстановлен")
             if (info.pending_update_count or 0) > 200:
                 await bot.send_message(ADMIN_ID,
-                                       f"⚠️ Очередь апдейтов: {info.pending_update_count}\n"
-                                       f"Ошибка: {escape_html(scrub(info.last_error_message or '—'))}")
+                                       f"⚠️ Очередь апдейтов: {info.pending_update_count}")
         except Exception as e:
             log("watchdog:", e)
+
+
+async def daily_report_loop():
+    last_sent = None
+    while True:
+        try:
+            now = datetime.utcnow()
+            if now.hour == 6 and now.minute < 5:
+                today = now.strftime("%Y-%m-%d")
+                if last_sent != today:
+                    await daily_report()
+                    last_sent = today
+        except Exception as e:
+            log("daily_report_loop:", e)
+        await asyncio.sleep(60)
 
 
 # ================== МЕНЮ КОМАНД ==================
 async def setup_bot_commands():
     user_commands = [
         BotCommand(command="start", description="🏡 Запустить / Главное меню"),
-        BotCommand(command="menu", description="🏠 Открыть главное меню"),
+        BotCommand(command="menu", description="🏠 Главное меню"),
         BotCommand(command="profile", description="🥷🏻 Мой профиль"),
         BotCommand(command="my_lots", description="📚 Мои объявления"),
-        BotCommand(command="subs", description="🔔 Подписки на объявления"),
+        BotCommand(command="subs", description="🔔 Подписки"),
         BotCommand(command="help", description="❓ Помощь"),
-        BotCommand(command="cancel", description="❌ Отменить действие"),
+        BotCommand(command="cancel", description="❌ Отменить"),
     ]
     admin_commands = user_commands + [
-        BotCommand(command="sudo", description="🔓 Подтвердить личность (PIN)"),
+        BotCommand(command="sudo", description="🔓 Подтвердить PIN"),
         BotCommand(command="security", description="🔐 Состояние защиты"),
         BotCommand(command="panic", description="🚨 Закрыть/открыть бота"),
-        BotCommand(command="news", description="📰 Собрать новости сейчас"),
-        BotCommand(command="news_on", description="🟢 Включить автосбор новостей"),
-        BotCommand(command="news_off", description="🔴 Выключить автосбор"),
-        BotCommand(command="newsphoto", description="🖼 Резервные фото для новостей"),
-        BotCommand(command="news_check", description="🔎 Проверить ленты новостей"),
-        BotCommand(command="news_stats", description="📈 Статистика новостей"),
-        BotCommand(command="news_img", description="🔎 Проверить картинку статьи"),
-        BotCommand(command="news_reset", description="♻️ Сбросить отметки новостей"),
-        BotCommand(command="stats", description="📊 Статистика по разделам"),
-        BotCommand(command="check_ads", description="📋 Последние 30 объявлений"),
-        BotCommand(command="dbinfo", description="🗂 Схема и целостность базы"),
-        BotCommand(command="broadcast", description="📢 Рассылка (нужен /sudo)"),
-        BotCommand(command="send", description="✉️ Написать пользователю"),
-        BotCommand(command="users", description="👥 Список пользователей"),
-        BotCommand(command="backup", description="💾 Выгрузить бэкап"),
+        BotCommand(command="backup_status", description="📌 Статус хранилища бэкапов"),
+        BotCommand(command="backup", description="💾 Бэкап в личку + канал"),
         BotCommand(command="restore", description="📥 Восстановить базу"),
-        BotCommand(command="fix_tags", description="♻️ Обновить посты в каналах"),
-        BotCommand(command="chat_clean", description="🧹 Убрать клавиатуру в чате"),
-        BotCommand(command="chat_reset", description="♻️ Сброс меню в чате"),
-        BotCommand(command="chat_unpin", description="📌 Открепить в чате"),
-        BotCommand(command="chat_del", description="🗑 Удалить сообщение в чате"),
-        BotCommand(command="reload_menu", description="🔄 Обновить меню команд"),
+        BotCommand(command="restore_now", description="⚡ Восстановить из канала"),
+        BotCommand(command="chatid", description="🆔 Узнать ID канала"),
+        BotCommand(command="report", description="📊 Отчёт сейчас"),
+        BotCommand(command="ban", description="⛔ Забанить"),
+        BotCommand(command="unban", description="✅ Разбанить"),
+        BotCommand(command="balance", description="📦 Баланс постов"),
+        BotCommand(command="news", description="📰 Собрать новости"),
+        BotCommand(command="news_on", description="🟢 Автосбор вкл"),
+        BotCommand(command="news_off", description="🔴 Автосбор выкл"),
+        BotCommand(command="newsphoto", description="🖼 Резервные фото"),
+        BotCommand(command="news_check", description="🔎 Проверить ленты"),
+        BotCommand(command="news_stats", description="📈 Статистика новостей"),
+        BotCommand(command="news_img", description="🔎 Проверить картинку"),
+        BotCommand(command="news_reset", description="♻️ Сброс отметок"),
+        BotCommand(command="stats", description="📊 Статистика"),
+        BotCommand(command="check_ads", description="📋 Последние объявления"),
+        BotCommand(command="dbinfo", description="🗂 Состояние базы"),
+        BotCommand(command="broadcast", description="📢 Рассылка"),
+        BotCommand(command="send", description="✉️ Написать пользователю"),
+        BotCommand(command="users", description="👥 Пользователи"),
+        BotCommand(command="fix_tags", description="♻️ Обновить посты"),
+        BotCommand(command="chat_clean", description="🧹 Убрать клавиатуру"),
+        BotCommand(command="chat_reset", description="♻️ Сброс меню чата"),
+        BotCommand(command="chat_unpin", description="📌 Открепить"),
+        BotCommand(command="chat_del", description="🗑 Удалить сообщение"),
+        BotCommand(command="reload_menu", description="🔄 Обновить меню"),
     ]
     for scope, cmds in (
         (BotCommandScopeDefault(), []),
@@ -4366,29 +5135,26 @@ async def handle_non_text(message: types.Message, state: FSMContext):
         return
     current = await state.get_state()
     if current == AdForm.uploading_photos.state:
-        await message.answer("📸 Нужны именно ФОТО (сжатые), а не файл, видео или стикер.",
+        await message.answer("📸 Нужны ФОТО (сжатые), а не файл/видео/стикер.",
                              reply_markup=photos_kb())
         return
     if current == AdForm.waiting_for_restore_db.state:
-        await message.answer("📁 Пришлите файлы базы как ДОКУМЕНТ.", reply_markup=restore_kb())
+        await message.answer("📁 Пришлите файл базы как ДОКУМЕНТ.", reply_markup=restore_kb())
         return
     if current == NewsEdit.waiting_photo.state:
-        await message.answer("🖼 Пришлите именно ФОТО для резерва новостей.",
-                             reply_markup=news_photo_kb())
+        await message.answer("🖼 Пришлите ФОТО для резерва.", reply_markup=news_photo_kb())
         return
-    await message.answer("📎 Я понимаю только текстовые сообщения.\n"
-                         "Напишите текстом или воспользуйтесь меню ниже 👇", reply_markup=bottom_menu())
+    await message.answer("📎 Я понимаю только текст.\nМеню ниже 👇", reply_markup=bottom_menu())
 
 
 @dp.message(F.text.startswith("/"), F.chat.type == ChatType.PRIVATE)
 async def unknown_command(message: types.Message):
-    await message.answer("🤷 Неизвестная команда. Откройте меню: /menu", reply_markup=bottom_menu())
+    await message.answer("🤷 Неизвестная команда. Меню: /menu", reply_markup=bottom_menu())
 
 
 @dp.message(F.text, F.chat.type == ChatType.PRIVATE)
 async def fallback_text(message: types.Message):
-    await message.answer("Я не понял сообщение 🙂\nОткройте главное меню: /menu",
-                         reply_markup=bottom_menu())
+    await message.answer("Я не понял 🙂\nМеню: /menu", reply_markup=bottom_menu())
 
 
 # ================== ЗАПУСК ==================
@@ -4396,29 +5162,25 @@ async def fallback_text(message: types.Message):
 async def webhook_guard(request, handler):
     if request.path != "/webhook":
         return await handler(request)
-
     ip = (request.headers.get("X-Forwarded-For") or request.remote or "").split(",")[-1].strip()
     now = time.time()
     rec = _webhook_bad.get(ip)
     if rec and rec[0] >= WEBHOOK_BAD_LIMIT and now - rec[1] < WEBHOOK_BAN_SECONDS:
         raise web.HTTPForbidden(text="banned")
-
     got = request.headers.get("X-Telegram-Bot-Api-Secret-Token") or ""
     if not hmac.compare_digest(got, WEBHOOK_SECRET):
         count = (rec[0] + 1) if rec and now - rec[1] < WEBHOOK_BAN_SECONDS else 1
         _webhook_bad[ip] = [count, now]
         if count == WEBHOOK_BAD_LIMIT:
-            log(f"webhook: IP {ip} забанен ({count} неверных секретов)")
+            log(f"webhook: IP {ip} забанен")
             try:
-                await bot.send_message(
-                    ADMIN_ID,
-                    f"🚨 <b>Атака на вебхук</b>\n\nIP: <code>{escape_html(ip)}</code>\n"
-                    f"{count} запросов с неверным секретом.\n"
-                    f"IP заблокирован на {WEBHOOK_BAN_SECONDS // 60} мин.", parse_mode="HTML")
+                await bot.send_message(ADMIN_ID,
+                                       f"🚨 <b>Атака на вебхук</b>\nIP: <code>{escape_html(ip)}</code>\n"
+                                       f"{count} неверных секретов. Бан {WEBHOOK_BAN_SECONDS//60} мин.",
+                                       parse_mode="HTML")
             except Exception:
                 pass
         raise web.HTTPUnauthorized(text="bad secret")
-
     if WEBHOOK_CHECK_IP:
         try:
             addr = ipaddress.ip_address(ip)
@@ -4426,13 +5188,20 @@ async def webhook_guard(request, handler):
             raise web.HTTPForbidden(text="bad ip")
         if not any(addr in net for net in TELEGRAM_NETS):
             raise web.HTTPForbidden(text="not telegram")
-
     if len(_webhook_bad) > 5000:
         _webhook_bad.clear()
     return await handler(request)
 
 
 async def on_startup(bot: Bot):
+    restored = False
+    if not os.path.exists(DB_PATH) or os.path.getsize(DB_PATH) < 1000:
+        log("База отсутствует — пробую восстановить из Telegram-хранилища…")
+        restored = await restore_from_telegram(DB_PATH)
+        if restored:
+            log("✅ База восстановлена из Telegram")
+        else:
+            log("⚠️ Бэкап не найден, стартуем с чистой базой")
     await init_db()
     await setup_bot_commands()
     os.makedirs(BACKUP_DIR, exist_ok=True)
@@ -4440,14 +5209,26 @@ async def on_startup(bot: Bot):
     if base_url:
         await bot.set_webhook(f"{base_url}/webhook", secret_token=WEBHOOK_SECRET,
                               drop_pending_updates=False)
-        log(f"Webhook установлен: {base_url}/webhook")
+        log(f"Webhook: {base_url}/webhook")
     for section, chans in SECTION_CHANNELS.items():
-        log(f"Раздел {section} → {', '.join(chans)}")
-    log(f"Новости → {NEWS_CHANNEL}, интервал {NEWS_INTERVAL // 60} мин")
+        log(f"{section} → {', '.join(chans)}")
+    log(f"Новости → {NEWS_CHANNEL}, каждые {NEWS_INTERVAL // 60} мин")
     log(f"Защита: секрет ✅ | PIN {'✅' if ADMIN_PIN else '❌'} | "
         f"аудит {'✅' if AUDIT_CHAT_ID else '❌'} | "
-        f"шифрование {'✅' if (BACKUP_PASSWORD and CRYPTO_OK) else '❌'}")
-    await audit("🟢 Бот запущен")
+        f"шифр {'✅' if (BACKUP_PASSWORD and CRYPTO_OK) else '❌'} | "
+        f"хранилище {'✅' if BACKUP_CHAT_ID else '❌'}")
+    if restored:
+        try:
+            async with aiosqlite.connect(DB_PATH) as db:
+                async with db.execute("SELECT COUNT(*) FROM listings") as cur:
+                    cnt = (await cur.fetchone())[0]
+            await bot.send_message(ADMIN_ID,
+                                   f"♻️ <b>База восстановлена автоматически</b>\n\n"
+                                   f"Объявлений: {cnt}\nИсточник: Telegram-хранилище",
+                                   parse_mode="HTML")
+        except Exception:
+            pass
+    await audit("🟢 Бот запущен" + (" (база восстановлена)" if restored else ""))
 
 
 async def health_check(request):
@@ -4463,6 +5244,8 @@ async def main():
 
     dp.message.outer_middleware(AdminErrorMiddleware())
     dp.callback_query.outer_middleware(AdminErrorMiddleware())
+    dp.message.outer_middleware(BanCheckMiddleware())
+    dp.callback_query.outer_middleware(BanCheckMiddleware())
     dp.message.outer_middleware(PrivateOnlyMiddleware())
     dp.callback_query.outer_middleware(PrivateOnlyMiddleware())
     dp.callback_query.outer_middleware(CallbackGuardMiddleware())
@@ -4474,13 +5257,14 @@ async def main():
     dp.startup.register(on_startup)
     setup_application(app, dp, bot=bot)
     tasks = [asyncio.create_task(c) for c in
-             (expire_loop(), unpin_loop(), backup_loop(), watchdog_loop(), news_loop())]
+             (expire_loop(), unpin_loop(), backup_loop(), watchdog_loop(),
+              news_loop(), daily_report_loop())]
 
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", int(_env("PORT", "8080")))
     await site.start()
-    log(f"Сервер запущен на порту {_env('PORT', '8080')}")
+    log(f"Сервер на порту {_env('PORT', '8080')}")
     try:
         await asyncio.Event().wait()
     finally:
