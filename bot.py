@@ -956,6 +956,11 @@ class PrivateOnlyMiddleware(BaseMiddleware):
             chat = event.chat
         elif isinstance(event, types.CallbackQuery):
             chat = getattr(event.message, "chat", None)
+            # Разрешаем избранное из каналов
+            if chat and chat.type == "channel":
+                payload = event.data or ""
+                if payload.startswith(("save_", "unsave_")):
+                    return await handler(event, data)
         if chat is not None and chat.type != ChatType.PRIVATE:
             return None
         return await handler(event, data)
