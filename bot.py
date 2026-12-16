@@ -978,7 +978,7 @@ class BanCheckMiddleware(BaseMiddleware):
 
 CALLBACK_ALLOWED_PREFIXES = (
     "publish", "pub_free", "pub_paid", "pub_package", "pkg_", "free_continue",
-    "main_menu", "my_ads", "profile", "help", "subs_menu", "sub_add", "sub_list", "sub_del_",
+    "main_menu", "my_ads", "profile", "help", "favorites_menu", "subs_menu", "sub_add", "sub_list", "sub_del_",
     "adtype_", "sec_", "cat_", "subcat_", "size_", "del_", "back_to_", "photos_done",
     "reset_ad", "send_moderation", "approve_", "reject_", "lot_", "remove_", "renew_",
     "promote_", "pay_", "donatepay_done", "verify_", "dp_", "forget_", "restore_",
