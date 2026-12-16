@@ -1,19 +1,9 @@
 # ============================================================
-#  JustTrade — bot.py  (финальная версия, все исправления)
+#  JustTrade — bot.py  (финальная версия)
 #  ЧАСТЬ 1/5
 # ============================================================
-import os
-import re
-import io
-import json
-import time
-import hmac
-import shutil
-import hashlib
-import asyncio
-import sqlite3
-import ipaddress
-import traceback
+import os, re, io, json, time, hmac, shutil, hashlib, asyncio, sqlite3
+import ipaddress, traceback
 import html as _htmlmod
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
@@ -21,8 +11,7 @@ from typing import Dict
 from urllib.parse import urljoin, urlparse, quote
 from email.utils import parsedate_to_datetime
 
-import aiohttp
-import aiosqlite
+import aiohttp, aiosqlite
 from aiohttp import web
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
@@ -72,7 +61,6 @@ ADMIN_PIN = _env("ADMIN_PIN")
 BACKUP_PASSWORD = _env("BACKUP_PASSWORD")
 _audit_raw = _env("AUDIT_CHAT_ID")
 AUDIT_CHAT_ID = int(_audit_raw) if re.fullmatch(r"-?\d{5,20}", _audit_raw or "") else None
-
 _backup_raw = _env("BACKUP_CHAT_ID")
 BACKUP_CHAT_ID = int(_backup_raw) if re.fullmatch(r"-?\d{5,20}", _backup_raw or "") else None
 BACKUP_KEEP_LOCAL = 12
@@ -81,11 +69,9 @@ BACKUP_INTERVAL = int(_env("BACKUP_INTERVAL", "1800") or "1800")
 if not TOKEN:
     raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
 if not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", WEBHOOK_SECRET or ""):
-    raise RuntimeError("WEBHOOK_SECRET обязателен: 16–256 символов, только A-Z a-z 0-9 _ -")
+    raise RuntimeError("WEBHOOK_SECRET обязателен: 16–256 символов")
 if ADMIN_PIN and not re.fullmatch(r"\d{6,12}", ADMIN_PIN):
     raise RuntimeError("ADMIN_PIN должен быть 6–12 цифр")
-if BACKUP_PASSWORD and not CRYPTO_OK:
-    print("WARNING: BACKUP_PASSWORD задан, но нет cryptography — бэкапы отправляться не будут")
 
 SECTION_CHANNELS = {
     "Электроника": ["@JustTechnic", "@baraholkamskkupiproday"],
@@ -159,7 +145,6 @@ PACKAGES = {
 MENU_MAIN, MENU_PROFILE, MENU_LOTS = "🏡 Главное меню", "🥷🏻 Профиль", "📚 Мои лоты"
 MENU_BUTTONS = {MENU_MAIN, MENU_PROFILE, MENU_LOTS}
 
-AD_TYPE_NAMES = {"sell": "💵 Продажа", "buy": "🕵🏻 Покупка", "exchange": "🔁 Обмен"}
 AD_TYPE_LABELS = {"sell": "💵 Продам", "buy": "🕵🏻 Куплю", "exchange": "🔁 Обменяю"}
 
 
@@ -265,6 +250,7 @@ class NewsEdit(StatesGroup):
     waiting_photo = State()
 
 
+# ================== ЗАЩИТА ==================
 def scrub(text) -> str:
     s = str(text)
     for secret in (TOKEN, WEBHOOK_SECRET, ADMIN_PIN, BACKUP_PASSWORD):
@@ -299,13 +285,12 @@ async def require_sudo(message: types.Message) -> bool:
     if message.from_user.id != ADMIN_ID:
         return False
     if not ADMIN_PIN:
-        await message.answer("🔒 Задайте <code>ADMIN_PIN</code> в переменных Render — "
-                             "без него опасные команды отключены.", parse_mode="HTML")
+        await message.answer("🔒 Задайте <code>ADMIN_PIN</code> в переменных Render.",
+                             parse_mode="HTML")
         return False
     if is_sudo(ADMIN_ID):
         return True
-    await message.answer("🔒 Нужен <code>/sudo PIN</code> — команда меняет данные, "
-                         "рассылает сообщения или выгружает базу.", parse_mode="HTML")
+    await message.answer("🔒 Нужен <code>/sudo PIN</code>.", parse_mode="HTML")
     return False
 
 
@@ -321,20 +306,19 @@ async def flag_suspicious(kind: str):
         PANIC["since"] = utc_now().isoformat()
         await audit(f"🚨 Авто-PANIC: {cnt} событий «{kind}»")
         try:
-            await bot.send_message(
-                ADMIN_ID,
-                f"🚨 Бот автоматически закрыт\n\n{cnt} подозрительных событий «{kind}» "
-                f"за {SUSPICIOUS_WINDOW // 60} минут.\nОткрыть: /sudo PIN → /panic off",
-                parse_mode="HTML")
+            await bot.send_message(ADMIN_ID,
+                f"🚨 Бот автоматически закрыт.\n{cnt} подозрительных событий за "
+                f"{SUSPICIOUS_WINDOW // 60} мин.\nОткрыть: /sudo PIN → /panic off")
         except Exception:
             pass
 
 
+# ================== ШИФРОВАНИЕ ==================
 def _derive_key(password: str, salt: bytes) -> bytes:
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000, 32)
 
 
-def encrypt_file(src: str, dst: str, password: str):
+def encrypt_file(src, dst, password):
     salt, nonce = os.urandom(16), os.urandom(12)
     with open(src, "rb") as f:
         data = f.read()
@@ -343,13 +327,12 @@ def encrypt_file(src: str, dst: str, password: str):
         f.write(b"JTB1" + salt + nonce + ct)
 
 
-def decrypt_file(src: str, dst: str, password: str):
+def decrypt_file(src, dst, password):
     with open(src, "rb") as f:
         raw = f.read()
     if not raw.startswith(b"JTB1"):
         raise ValueError("не зашифрованный файл JustTrade")
-    salt, nonce, ct = raw[4:20], raw[20:32], raw[32:]
-    data = AESGCM(_derive_key(password, salt)).decrypt(nonce, ct, None)
+    data = AESGCM(_derive_key(password, raw[4:20])).decrypt(raw[20:32], raw[32:], None)
     with open(dst, "wb") as f:
         f.write(data)
 
@@ -364,53 +347,48 @@ async def make_snapshot() -> str:
     return path
 
 
+# ================== TELEGRAM-ХРАНИЛИЩЕ ==================
 async def send_backup_to_telegram(local_path: str, caption: str) -> bool:
     if BACKUP_CHAT_ID is None:
-        log("BACKUP_CHAT_ID не задан — хранилище отключено")
+        log("BACKUP_CHAT_ID не задан")
         return False
     try:
         msg = await bot.send_document(BACKUP_CHAT_ID, FSInputFile(local_path),
                                       caption=caption, disable_notification=True)
         try:
-            await bot.pin_chat_message(BACKUP_CHAT_ID, msg.message_id,
-                                       disable_notification=True)
+            await bot.pin_chat_message(BACKUP_CHAT_ID, msg.message_id, disable_notification=True)
         except Exception as e:
             log("pin backup failed:", e)
-        log(f"✅ Бэкап в Telegram: message_id={msg.message_id}")
+        log(f"✅ Бэкап в Telegram: msg_id={msg.message_id}")
         return True
     except Exception as e:
-        log("❌ Отправка бэкапа в канал:", e)
+        log("❌ Отправка бэкапа:", e)
         return False
 
 
 async def restore_from_telegram(local_path: str) -> bool:
     if BACKUP_CHAT_ID is None:
-        log("BACKUP_CHAT_ID не задан — автовосстановление недоступно")
         return False
     tmp = None
     try:
         chat = await bot.get_chat(BACKUP_CHAT_ID)
         pinned = getattr(chat, "pinned_message", None)
         if not pinned:
-            log("В канале нет закреплённого бэкапа")
+            log("Нет закреплённого бэкапа")
             return False
         doc = getattr(pinned, "document", None)
         if not doc:
-            log("В закреплённом сообщении нет документа")
             return False
         name = (doc.file_name or "").lower()
         is_enc = name.endswith(".dbenc")
         if not (is_enc or name.endswith((".db", ".db3", ".sqlite", ".sqlite3"))):
-            log(f"Закреплён не файл базы: {name}")
             return False
         os.makedirs(BACKUP_DIR, exist_ok=True)
-        tmp = os.path.join(BACKUP_DIR, f"tg_restore_{int(time.time())}" +
-                           (".dbenc" if is_enc else ".db"))
+        tmp = os.path.join(BACKUP_DIR, f"tg_{int(time.time())}" + (".dbenc" if is_enc else ".db"))
         tg_file = await bot.get_file(doc.file_id)
         await bot.download_file(tg_file.file_path, tmp)
         if is_enc:
             if not (CRYPTO_OK and BACKUP_PASSWORD):
-                log("Бэкап зашифрован, но нет BACKUP_PASSWORD/cryptography")
                 return False
             decrypt_file(tmp, local_path, BACKUP_PASSWORD)
             os.remove(tmp)
@@ -420,56 +398,42 @@ async def restore_from_telegram(local_path: str) -> bool:
             tmp = None
         with open(local_path, "rb") as f:
             if f.read(16) != b"SQLite format 3\x00":
-                raise ValueError("скачанный файл не SQLite")
-        log(f"✅ База восстановлена из Telegram (message_id={pinned.message_id})")
+                raise ValueError("не SQLite")
+        log("✅ База восстановлена из Telegram")
         return True
     except Exception as e:
-        log("❌ Восстановление из Telegram:", e)
+        log("❌ Восстановление:", e)
         for p in (tmp, local_path):
             if p and os.path.exists(p):
-                try:
-                    os.remove(p)
-                except Exception:
-                    pass
+                try: os.remove(p)
+                except Exception: pass
         return False
 
 
+# ================== ХЕЛПЕРЫ ==================
 def row_get(row, key, default=None):
-    if row is None:
-        return default
-    try:
-        value = row[key]
-    except (KeyError, IndexError, TypeError):
-        return default
-    return default if value is None else value
+    if row is None: return default
+    try: v = row[key]
+    except (KeyError, IndexError, TypeError): return default
+    return default if v is None else v
 
 
 def escape_html(text) -> str:
-    if text is None:
-        return ""
-    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") if text else ""
 
 
 def hashtag(text) -> str:
-    if not text:
-        return ""
+    if not text: return ""
     raw = str(text).strip()
-    if raw in HASHTAG_ALIASES:
-        return "#" + HASHTAG_ALIASES[raw]
+    if raw in HASHTAG_ALIASES: return "#" + HASHTAG_ALIASES[raw]
     parts = [p for p in re.split(r"[^\w]+", raw, flags=re.UNICODE) if p]
-    if not parts:
-        return ""
-    joined = "".join(p[0].upper() + p[1:] for p in parts)
-    joined = re.sub(r"[^0-9A-Za-zА-Яа-яЁё_]", "", joined)
+    if not parts: return ""
+    joined = re.sub(r"[^0-9A-Za-zА-Яа-яЁё_]", "", "".join(p[0].upper() + p[1:] for p in parts))
     return "#" + joined if joined else ""
 
 
-def _strip_tags(t: str) -> str:
-    return re.sub(r"<[^>]*>", "", t or "")
-
-
-def tg_len(t: str) -> int:
-    return len((t or "").encode("utf-16-le")) // 2
+def _strip_tags(t): return re.sub(r"<[^>]*>", "", t or "")
+def tg_len(t): return len((t or "").encode("utf-16-le")) // 2
 
 
 def get_section(obj) -> str:
@@ -477,49 +441,39 @@ def get_section(obj) -> str:
     return s if s in SECTION_CHANNELS else DEFAULT_SECTION
 
 
-def form_label(data) -> str:
-    if isinstance(data, dict):
-        return data.get("subcategory") or data.get("category") or "—"
+def form_label(data):
+    if isinstance(data, dict): return data.get("subcategory") or data.get("category") or "—"
     return row_get(data, "subcategory") or row_get(data, "category") or "—"
 
 
-def size_label(section: str) -> str:
-    return {"Одежда": "📏Размер", "Искусство": "📐Размер"}.get(section, "💾Память")
+def size_label(section): return {"Одежда": "📏Размер", "Искусство": "📐Размер"}.get(section, "💾Память")
+def section_icon(section): return {"Одежда": "👕", "Искусство": "🎨"}.get(section, "📱")
 
 
-def section_icon(section: str) -> str:
-    return {"Одежда": "👕", "Искусство": "🎨"}.get(section, "📱")
-
-
-def name_prompt(section: str) -> str:
+def name_prompt(section):
     return ("Напишите модель устройства или ключевую особенность." if section == "Электроника"
             else "Напишите название товара или ключевую особенность.")
 
 
-def desc_prompt(section: str, size_asked: bool = True) -> str:
+def desc_prompt(section, size_asked=True):
     if section == "Электроника":
-        base = ("Теперь нужно сделать описание: внешний вид, состояние, "
-                "комплектация, ремонты, возможен ли торг.")
-        tail = "\nПамять уже указана, повторять не нужно." if size_asked else ""
-    else:
-        base = ("Теперь нужно сделать описание: внешний вид, состояние, "
-                "комплектация, материалы изделия и возможен ли торг.")
-        tail = "\nРазмеры уже указаны, повторять не обязательно."
-    return base + tail
+        base = "Теперь описание: внешний вид, состояние, комплектация, ремонты, торг."
+        return base + ("\nПамять уже указана." if size_asked else "")
+    return ("Теперь описание: внешний вид, состояние, комплектация, материалы, торг."
+            "\nРазмеры уже указаны.")
 
 
-def delivery_prompt(section: str) -> str:
-    word = "устройство" if section == "Электроника" else "товар"
-    return f"Отправите ли вы {word} через какую либо транспортную компанию?"
+def delivery_prompt(section):
+    w = "устройство" if section == "Электроника" else "товар"
+    return f"Отправите ли вы {w} через транспортную компанию?"
 
 
-def make_author_tag(username, first_name, user_id) -> str:
-    if username:
-        return f'<a href="https://t.me/{username}">@{escape_html(username)}</a>'
+def make_author_tag(username, first_name, user_id):
+    if username: return f'<a href="https://t.me/{username}">@{escape_html(username)}</a>'
     return f'<a href="tg://user?id={user_id}">{escape_html(first_name or "Продавец")}</a>'
 
 
-async def get_author_tag(user_id: int) -> str:
+async def get_author_tag(user_id):
     try:
         chat = await bot.get_chat(user_id)
         return make_author_tag(chat.username, chat.first_name, user_id)
@@ -527,79 +481,66 @@ async def get_author_tag(user_id: int) -> str:
         return f'<a href="tg://user?id={user_id}">Продавец</a>'
 
 
-async def is_verified(user_id: int) -> bool:
+async def is_verified(user_id):
     try:
         async with aiosqlite.connect(DB_PATH) as db:
-            async with db.execute("SELECT verified FROM users WHERE user_id=?", (user_id,)) as cur:
-                row = await cur.fetchone()
-        return bool(row[0]) if row else False
-    except Exception:
-        return False
+            async with db.execute("SELECT verified FROM users WHERE user_id=?", (user_id,)) as c:
+                r = await c.fetchone()
+        return bool(r[0]) if r else False
+    except Exception: return False
 
 
-async def is_banned(user_id: int) -> bool:
+async def is_banned(user_id):
     try:
         async with aiosqlite.connect(DB_PATH) as db:
-            async with db.execute("SELECT banned FROM users WHERE user_id=?", (user_id,)) as cur:
-                row = await cur.fetchone()
-        return bool(row[0]) if row else False
-    except Exception:
-        return False
+            async with db.execute("SELECT banned FROM users WHERE user_id=?", (user_id,)) as c:
+                r = await c.fetchone()
+        return bool(r[0]) if r else False
+    except Exception: return False
 
 
-def fsm_for_user(user_id: int) -> FSMContext:
-    return FSMContext(storage=dp.storage,
-                      key=StorageKey(bot_id=bot.id, chat_id=user_id, user_id=user_id))
+def fsm_for_user(user_id):
+    return FSMContext(storage=dp.storage, key=StorageKey(bot_id=bot.id, chat_id=user_id, user_id=user_id))
 
 
-async def get_clean_text(message: types.Message, limit: int):
+async def get_clean_text(message, limit):
     text = (message.text or "").strip()
     if not text:
-        await message.answer("⚠️ Пустое сообщение. Напишите, пожалуйста, текстом.")
+        await message.answer("⚠️ Пустое сообщение.")
         return None
     if len(text) > limit:
-        await message.answer(f"⚠️ Слишком длинно: {len(text)} симв. Максимум — {limit}.")
+        await message.answer(f"⚠️ Слишком длинно: {len(text)}/{limit}.")
         return None
     return text
 
 
 class TextAnswer(BaseFilter):
-    async def __call__(self, message: Message) -> bool:
-        text = (message.text or "").strip()
-        if not text or text.startswith("/"):
-            return False
-        return text not in MENU_BUTTONS
+    async def __call__(self, message):
+        t = (message.text or "").strip()
+        return bool(t) and not t.startswith("/") and t not in MENU_BUTTONS
 
 
+# ================== ТЕКСТ ПОСТА ==================
 def build_post_text(ad, status="АКТУАЛЬНО", author_tag=None, author_id=None,
-                    verified=False, max_len=MAX_CAPTION) -> str:
+                    verified=False, max_len=MAX_CAPTION):
     section = get_section(ad)
-    model = str(row_get(ad, "model", "—"))
-    price = str(row_get(ad, "price", "—"))
-    city = str(row_get(ad, "city", "—"))
-    category = str(row_get(ad, "category", "—"))
-    description = str(row_get(ad, "description", ""))
-    delivery = str(row_get(ad, "delivery", "—"))
-    size_val = row_get(ad, "memory")
-    subcat = row_get(ad, "subcategory")
+    model, price, city = str(row_get(ad,"model","—")), str(row_get(ad,"price","—")), str(row_get(ad,"city","—"))
+    description, delivery = str(row_get(ad,"description","")), str(row_get(ad,"delivery","—"))
+    size_val, subcat = row_get(ad,"memory"), row_get(ad,"subcategory")
     uid = row_get(ad, "user_id", author_id)
     kind = ad_type_label(row_get(ad, "ad_type"))
-    tag = author_tag or (f'<a href="tg://user?id={author_id}">Продавец</a>'
-                         if author_id else escape_html(str(uid)))
+    tag = author_tag or (f'<a href="tg://user?id={author_id}">Продавец</a>' if author_id else escape_html(str(uid)))
     suffix = (" ✅" if status == "ПРОДАНО" else " ✅ Проверенный продавец") if verified else ""
     if status == "ПРОДАНО":
         return (f"❌ПРОДАНО❌\n{kind}\n📦 {escape_html(model)}\n💸 {escape_html(price)}\n"
                 f"🇷🇺 {escape_html(city)}\n\n🥷🏻 {tag}{suffix}")
     header = "✅АКТУАЛЬНО✅"
-    if bool(row_get(ad, "is_promoted", 0)):
-        header = "🔥 ТОП\n" + header
-    tags_line = " ".join(t for t in (hashtag(section), hashtag(category), hashtag(subcat)) if t)
-    head = (f"{header}\n{tags_line}\n{hashtag(city)}\n\n{kind}\n\n📦 {model}\n\n")
-    if size_val and size_val != "—":
-        head += f"{size_label(section)}: {size_val}\n\n"
+    if bool(row_get(ad, "is_promoted", 0)): header = "🔥 ТОП\n" + header
+    tags = " ".join(t for t in (hashtag(section), hashtag(row_get(ad,"category")), hashtag(subcat)) if t)
+    head = f"{header}\n{tags}\n{hashtag(city)}\n\n{kind}\n\n📦 {model}\n\n"
+    if size_val and size_val != "—": head += f"{size_label(section)}: {size_val}\n\n"
     tail = f"\n\n🇷🇺{city}\n💸{price}\n🚛{delivery}\n\n🥷🏻"
-    overhead = tg_len(head) + tg_len(tail) + tg_len(_strip_tags(tag)) + tg_len(suffix)
-    budget = max(0, max_len - overhead)
+    budget = max(0, max_len - tg_len(head) - tg_len(tail) - tg_len(_strip_tags(tag)) - tg_len(suffix))
     if tg_len(description) > budget:
         description = description[:max(0, budget - 1)].rstrip() + "…"
     return escape_html(head) + escape_html(description) + escape_html(tail) + tag + suffix
@@ -610,114 +551,88 @@ def iter_first_posts(ad):
     pairs = [p.strip() for p in raw.split(",") if p.strip()]
     if not pairs:
         ch, mid = row_get(ad, "channel"), row_get(ad, "message_id")
-        if ch and mid:
-            pairs = [f"{ch}:{mid}"]
+        if ch and mid: pairs = [f"{ch}:{mid}"]
     seen = set()
     for pair in pairs:
-        if ":" not in pair:
-            continue
+        if ":" not in pair: continue
         ch, mid = pair.rsplit(":", 1)
-        if ch in seen:
-            continue
+        if ch in seen: continue
         seen.add(ch)
-        try:
-            yield ch, int(mid)
-        except ValueError:
-            continue
+        try: yield ch, int(mid)
+        except ValueError: continue
 
 
 def iter_all_posts(ad):
-    raw = row_get(ad, "message_ids", "") or ""
-    for pair in [p.strip() for p in raw.split(",") if p.strip()]:
-        if ":" not in pair:
-            continue
+    for pair in [p.strip() for p in (row_get(ad,"message_ids","") or "").split(",") if p.strip()]:
+        if ":" not in pair: continue
         ch, mid = pair.rsplit(":", 1)
-        try:
-            yield ch, int(mid)
-        except ValueError:
-            continue
+        try: yield ch, int(mid)
+        except ValueError: continue
 
 
-async def edit_post_caption_only_first(ad, caption: str, parse_mode: str = "HTML"):
+async def edit_post_caption_only_first(ad, caption, parse_mode="HTML"):
     for ch, mid in iter_first_posts(ad):
         try:
-            await bot.edit_message_caption(chat_id=ch, message_id=mid,
-                                           caption=caption, parse_mode=parse_mode)
+            await bot.edit_message_caption(chat_id=ch, message_id=mid, caption=caption, parse_mode=parse_mode)
             continue
         except Exception as e:
-            if "message is not modified" in str(e).lower():
-                continue
+            if "message is not modified" in str(e).lower(): continue
         try:
-            await bot.edit_message_text(chat_id=ch, message_id=mid,
-                                        text=caption, parse_mode=parse_mode)
+            await bot.edit_message_text(chat_id=ch, message_id=mid, text=caption, parse_mode=parse_mode)
         except Exception as e:
-            log(f"edit post {ch}/{mid} failed:", e)
+            log(f"edit {ch}/{mid}:", e)
 
 
 async def pin_first_posts(ad):
     for ch, mid in iter_first_posts(ad):
-        try:
-            await bot.pin_chat_message(chat_id=ch, message_id=mid, disable_notification=True)
-        except Exception as e:
-            log(f"pin {ch}/{mid} failed:", e)
+        try: await bot.pin_chat_message(chat_id=ch, message_id=mid, disable_notification=True)
+        except Exception as e: log(f"pin {ch}/{mid}:", e)
 
 
 async def unpin_first_posts(ad):
     for ch, mid in iter_first_posts(ad):
-        try:
-            await bot.unpin_chat_message(chat_id=ch, message_id=mid)
-        except Exception:
-            pass
+        try: await bot.unpin_chat_message(chat_id=ch, message_id=mid)
+        except Exception: pass
 
 
-async def rebuild_caption(ad, status="АКТУАЛЬНО", promoted=None, verified=None) -> str:
+async def rebuild_caption(ad, status="АКТУАЛЬНО", promoted=None, verified=None):
     d = dict(ad)
-    if promoted is not None:
-        d["is_promoted"] = 1 if promoted else 0
+    if promoted is not None: d["is_promoted"] = 1 if promoted else 0
     uid = d["user_id"]
     ver = await is_verified(uid) if verified is None else verified
-    caption = build_post_text(d, status=status, author_tag=await get_author_tag(uid),
-                              author_id=uid, verified=ver)
+    caption = build_post_text(d, status=status, author_tag=await get_author_tag(uid), author_id=uid, verified=ver)
     await edit_post_caption_only_first(d, caption)
     return caption
 
 
-async def safe_edit_or_caption(message: types.Message, text: str, reply_markup=None):
+async def safe_edit_or_caption(message, text, reply_markup=None):
     try:
         if getattr(message, "caption", None) is not None:
             await message.edit_caption(caption=text, reply_markup=reply_markup, parse_mode="HTML")
         else:
             await message.edit_text(text, reply_markup=reply_markup, parse_mode="HTML")
     except Exception:
-        try:
-            await message.answer(text, reply_markup=reply_markup, parse_mode="HTML")
+        try: await message.answer(text, reply_markup=reply_markup, parse_mode="HTML")
         except Exception:
-            try:
-                await message.answer(_strip_tags(text), reply_markup=reply_markup)
-            except Exception:
-                pass
+            try: await message.answer(_strip_tags(text), reply_markup=reply_markup)
+            except Exception: pass
 
 
-async def safe_append_and_edit(message: types.Message, suffix: str):
+async def safe_append_and_edit(message, suffix):
     try:
         if getattr(message, "caption", None) is not None:
             await message.edit_caption(caption=(message.caption or "") + suffix, parse_mode="HTML")
         elif getattr(message, "text", None):
             await message.edit_text(message.text + suffix, parse_mode="HTML")
-    except Exception:
-        pass
+    except Exception: pass
 
 
-async def safe_answer(callback: types.CallbackQuery, text: str = None,
-                      show_alert: bool = False) -> None:
-    try:
-        await callback.answer(text, show_alert=show_alert)
+async def safe_answer(callback, text=None, show_alert=False):
+    try: await callback.answer(text, show_alert=show_alert)
     except Exception as e:
-        msg = str(e).lower()
-        if ("query is too old" in msg or "timeout" in msg
-                or "query id is invalid" in msg or "query_expired" in msg):
-            return
-        log("callback.answer failed:", e)
+        m = str(e).lower()
+        if any(w in m for w in ("query is too old", "timeout", "query id is invalid", "query_expired")): return
+        log("callback.answer:", e)
 
 
 async def ensure_favorites_table():
@@ -726,110 +641,90 @@ async def ensure_favorites_table():
             await db.execute("""CREATE TABLE IF NOT EXISTS favorites (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL, listing_id INTEGER NOT NULL,
-                created_at TIMESTAMP, UNIQUE(user_id, listing_id)
-            )""")
+                created_at TIMESTAMP, UNIQUE(user_id, listing_id))""")
             await db.commit()
     except Exception as e:
         log("ensure_favorites_table:", e)
 
 
+# ================== БД ==================
 async def init_db():
     await ensure_favorites_table()
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS listings (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER, ad_type TEXT, section TEXT, category TEXT, subcategory TEXT,
-                model TEXT, memory TEXT, description TEXT, price TEXT, city TEXT,
-                delivery TEXT, photos TEXT, status TEXT DEFAULT 'DRAFT',
-                created_at TIMESTAMP, expires_at TIMESTAMP, is_trial BOOLEAN DEFAULT 0,
-                channel TEXT, message_id INTEGER, message_ids TEXT, charge_id TEXT,
-                is_promoted INTEGER DEFAULT 0, promoted_until TIMESTAMP,
-                seller_verified INTEGER DEFAULT 0, full_caption TEXT
-            )""")
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY, first_seen TIMESTAMP,
-                verified INTEGER DEFAULT 0, blocked INTEGER DEFAULT 0,
-                banned INTEGER DEFAULT 0, ban_reason TEXT,
-                post_balance INTEGER DEFAULT 0, referrer_id INTEGER
-            )""")
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS subscriptions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL, keyword TEXT NOT NULL, created_at TIMESTAMP
-            )""")
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS payments (
-                charge_id TEXT PRIMARY KEY, user_id INTEGER, payload TEXT,
-                amount INTEGER, created_at TIMESTAMP
-            )""")
-        await db.execute("""CREATE TABLE IF NOT EXISTS news_seen(
-            guid TEXT PRIMARY KEY, topic TEXT, created_at TIMESTAMP)""")
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS news_drafts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT, title TEXT, summary TEXT,
-                url TEXT, source TEXT, image_file_id TEXT, status TEXT DEFAULT 'PENDING',
-                admin_message_id INTEGER, channel_message_id INTEGER, created_at TIMESTAMP
-            )""")
-        await db.execute("""CREATE TABLE IF NOT EXISTS news_photos(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT, file_id TEXT, created_at TIMESTAMP)""")
-        await db.execute("""CREATE TABLE IF NOT EXISTS news_settings(
-            key TEXT PRIMARY KEY, value TEXT)""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS listings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, ad_type TEXT, section TEXT,
+            category TEXT, subcategory TEXT, model TEXT, memory TEXT, description TEXT,
+            price TEXT, city TEXT, delivery TEXT, photos TEXT, status TEXT DEFAULT 'DRAFT',
+            created_at TIMESTAMP, expires_at TIMESTAMP, is_trial BOOLEAN DEFAULT 0,
+            channel TEXT, message_id INTEGER, message_ids TEXT, charge_id TEXT,
+            is_promoted INTEGER DEFAULT 0, promoted_until TIMESTAMP,
+            seller_verified INTEGER DEFAULT 0, full_caption TEXT)""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY, first_seen TIMESTAMP, verified INTEGER DEFAULT 0,
+            blocked INTEGER DEFAULT 0, banned INTEGER DEFAULT 0, ban_reason TEXT,
+            post_balance INTEGER DEFAULT 0, referrer_id INTEGER)""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS subscriptions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+            keyword TEXT NOT NULL, created_at TIMESTAMP)""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS payments (
+            charge_id TEXT PRIMARY KEY, user_id INTEGER, payload TEXT,
+            amount INTEGER, created_at TIMESTAMP)""")
+        await db.execute("CREATE TABLE IF NOT EXISTS news_seen(guid TEXT PRIMARY KEY, topic TEXT, created_at TIMESTAMP)")
+        await db.execute("""CREATE TABLE IF NOT EXISTS news_drafts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT, title TEXT, summary TEXT,
+            url TEXT, source TEXT, image_file_id TEXT, status TEXT DEFAULT 'PENDING',
+            admin_message_id INTEGER, channel_message_id INTEGER, created_at TIMESTAMP)""")
+        await db.execute("CREATE TABLE IF NOT EXISTS news_photos(id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT, file_id TEXT, created_at TIMESTAMP)")
+        await db.execute("CREATE TABLE IF NOT EXISTS news_settings(key TEXT PRIMARY KEY, value TEXT)")
         await db.commit()
+
         async with db.execute("PRAGMA table_info(listings)") as cur:
             existing = {r[1] for r in await cur.fetchall()}
-        required = {
-            "section": "TEXT", "subcategory": "TEXT", "message_ids": "TEXT", "charge_id": "TEXT",
-            "is_promoted": "INTEGER DEFAULT 0", "promoted_until": "TIMESTAMP",
-            "seller_verified": "INTEGER DEFAULT 0", "full_caption": "TEXT",
-            "ad_type": "TEXT", "model": "TEXT", "memory": "TEXT", "description": "TEXT",
-            "price": "TEXT", "city": "TEXT", "delivery": "TEXT", "photos": "TEXT",
-            "status": "TEXT DEFAULT 'DRAFT'", "created_at": "TIMESTAMP",
-            "expires_at": "TIMESTAMP", "is_trial": "BOOLEAN DEFAULT 0",
-            "channel": "TEXT", "message_id": "INTEGER",
-        }
-        for col, ctype in required.items():
+        for col, ct in {"section":"TEXT","subcategory":"TEXT","message_ids":"TEXT","charge_id":"TEXT",
+            "is_promoted":"INTEGER DEFAULT 0","promoted_until":"TIMESTAMP","seller_verified":"INTEGER DEFAULT 0",
+            "full_caption":"TEXT","ad_type":"TEXT","model":"TEXT","memory":"TEXT","description":"TEXT",
+            "price":"TEXT","city":"TEXT","delivery":"TEXT","photos":"TEXT","status":"TEXT DEFAULT 'DRAFT'",
+            "created_at":"TIMESTAMP","expires_at":"TIMESTAMP","is_trial":"BOOLEAN DEFAULT 0",
+            "channel":"TEXT","message_id":"INTEGER"}.items():
             if col not in existing:
                 try:
-                    await db.execute(f"ALTER TABLE listings ADD COLUMN {col} {ctype}")
+                    await db.execute(f"ALTER TABLE listings ADD COLUMN {col} {ct}")
                     await db.commit()
                 except sqlite3.OperationalError as e:
-                    log(f"ALTER {col} failed:", e)
+                    log(f"ALTER {col}:", e)
+
         async with db.execute("PRAGMA table_info(users)") as cur:
-            ucols = {r[1] for r in await cur.fetchall()}
-        for col, ctype in (("verified", "INTEGER DEFAULT 0"), ("blocked", "INTEGER DEFAULT 0"),
-                           ("banned", "INTEGER DEFAULT 0"), ("ban_reason", "TEXT"),
-                           ("post_balance", "INTEGER DEFAULT 0"), ("referrer_id", "INTEGER")):
-            if col not in ucols:
+            uc = {r[1] for r in await cur.fetchall()}
+        for col, ct in (("verified","INTEGER DEFAULT 0"),("blocked","INTEGER DEFAULT 0"),
+                        ("banned","INTEGER DEFAULT 0"),("ban_reason","TEXT"),
+                        ("post_balance","INTEGER DEFAULT 0"),("referrer_id","INTEGER")):
+            if col not in uc:
                 try:
-                    await db.execute(f"ALTER TABLE users ADD COLUMN {col} {ctype}")
+                    await db.execute(f"ALTER TABLE users ADD COLUMN {col} {ct}")
                     await db.commit()
-                except sqlite3.OperationalError:
-                    pass
-        await db.execute("CREATE INDEX IF NOT EXISTS idx_listings_user ON listings(user_id, status)")
-        await db.execute("CREATE INDEX IF NOT EXISTS idx_subs_user ON subscriptions(user_id)")
-        await db.execute("CREATE INDEX IF NOT EXISTS idx_favorites_user ON favorites(user_id)")
+                except sqlite3.OperationalError: pass
+
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_li ON listings(user_id,status)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_su ON subscriptions(user_id)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_fa ON favorites(user_id)")
         await db.commit()
     log("init_db finished")
 
 
 async def save_listing(user_id, data, status="PENDING_MODERATION", is_trial=False):
     async with aiosqlite.connect(DB_PATH) as db:
-        duration = timedelta(hours=24) if is_trial else timedelta(days=7)
+        dur = timedelta(hours=24) if is_trial else timedelta(days=7)
         now = utc_now()
-        cur = await db.execute("""
-            INSERT INTO listings (
-                user_id, ad_type, section, category, subcategory, model, memory, description,
-                price, city, delivery, photos, status, created_at, expires_at, is_trial, charge_id
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+        cur = await db.execute("""INSERT INTO listings (
+            user_id, ad_type, section, category, subcategory, model, memory, description,
+            price, city, delivery, photos, status, created_at, expires_at, is_trial, charge_id
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
             user_id, data.get("ad_type"), get_section(data), data.get("category"),
             data.get("subcategory"), data.get("model"), data.get("memory"),
             data.get("description"), data.get("price"), data.get("city"),
             data.get("delivery"), ",".join(data.get("photos") or []),
-            status, now.isoformat(), (now + duration).isoformat(),
-            1 if is_trial else 0, data.get("charge_id"),
-        ))
+            status, now.isoformat(), (now + dur).isoformat(),
+            1 if is_trial else 0, data.get("charge_id")))
         await db.commit()
         return cur.lastrowid
 # ============================================================
