@@ -1,6 +1,6 @@
 # ============================================================
-#  JustTrade — bot.py  (финальная версия с исправлениями)
-#  ЧАСТЬ 1/5. Склейте части 1 → 2 → 3 → 4 → 5 в один файл
+#  JustTrade — bot.py  (финальная версия, все исправления)
+#  ЧАСТЬ 1/5
 # ============================================================
 import os
 import re
@@ -184,37 +184,25 @@ NEWS_IMG_SKIP = ("logo", "icon", "favicon", "sprite", "avatar", "pixel", "spacer
 NEWS_TOPICS = {
     "tech": {
         "name": "Техника", "tag": "#Техника", "icon": "📱",
-        "feeds": [
-            "https://3dnews.ru/news/rss/",
-            "https://www.ixbt.com/export/news.rss",
-            "https://www.ferra.ru/export/news-rss.xml",
-        ],
+        "feeds": ["https://3dnews.ru/news/rss/", "https://www.ixbt.com/export/news.rss",
+                  "https://www.ferra.ru/export/news-rss.xml"],
         "queries": ["смартфон ноутбук гаджет новинка", "процессор видеокарта анонс"],
     },
     "fashion": {
         "name": "Одежда", "tag": "#Одежда", "icon": "👕",
-        "feeds": [
-            "https://www.theblueprint.ru/feed",
-            "https://spletnik.ru/rss",
-            "https://www.fashionnetwork.com/rss/ru",
-        ],
+        "feeds": ["https://www.theblueprint.ru/feed", "https://spletnik.ru/rss",
+                  "https://www.fashionnetwork.com/rss/ru"],
         "queries": ["мода одежда коллекция бренд", "неделя моды показ дизайнеры"],
     },
     "art": {
         "name": "Искусство", "tag": "#Искусство", "icon": "🎨",
-        "feeds": [
-            "https://artguide.com/rss",
-            "https://www.theartnewspaper.ru/rss",
-        ],
+        "feeds": ["https://artguide.com/rss", "https://www.theartnewspaper.ru/rss"],
         "queries": ["искусство выставка музей картина", "аукцион живопись галерея"],
     },
     "world": {
         "name": "Мир", "tag": "#Мир", "icon": "🌍",
-        "feeds": [
-            "https://naked-science.ru/feed",
-            "https://nplus1.ru/rss",
-            "https://techinsider.ru/rss/",
-        ],
+        "feeds": ["https://naked-science.ru/feed", "https://nplus1.ru/rss",
+                  "https://techinsider.ru/rss/"],
         "queries": ["научное открытие исследование", "космос миссия телескоп",
                     "археология находка раскопки", "медицина прорыв лечение",
                     "природа животные климат", "спорт рекорд чемпионат"],
@@ -336,7 +324,7 @@ async def flag_suspicious(kind: str):
             await bot.send_message(
                 ADMIN_ID,
                 f"🚨 Бот автоматически закрыт\n\n{cnt} подозрительных событий «{kind}» "
-                f"за {SUSPICIOUS_WINDOW // 60} минут.\n\nОткрыть: /sudo PIN → /panic off",
+                f"за {SUSPICIOUS_WINDOW // 60} минут.\nОткрыть: /sudo PIN → /panic off",
                 parse_mode="HTML")
         except Exception:
             pass
@@ -387,7 +375,7 @@ async def send_backup_to_telegram(local_path: str, caption: str) -> bool:
             await bot.pin_chat_message(BACKUP_CHAT_ID, msg.message_id,
                                        disable_notification=True)
         except Exception as e:
-            log("pin backup failed (нужно право закрепления):", e)
+            log("pin backup failed:", e)
         log(f"✅ Бэкап в Telegram: message_id={msg.message_id}")
         return True
     except Exception as e:
@@ -596,22 +584,17 @@ def build_post_text(ad, status="АКТУАЛЬНО", author_tag=None, author_id=
     subcat = row_get(ad, "subcategory")
     uid = row_get(ad, "user_id", author_id)
     kind = ad_type_label(row_get(ad, "ad_type"))
-
     tag = author_tag or (f'<a href="tg://user?id={author_id}">Продавец</a>'
                          if author_id else escape_html(str(uid)))
     suffix = (" ✅" if status == "ПРОДАНО" else " ✅ Проверенный продавец") if verified else ""
-
     if status == "ПРОДАНО":
-        return (f"❌ПРОДАНО❌\n{kind}\n"
-                f"📦 {escape_html(model)}\n💸 {escape_html(price)}\n"
+        return (f"❌ПРОДАНО❌\n{kind}\n📦 {escape_html(model)}\n💸 {escape_html(price)}\n"
                 f"🇷🇺 {escape_html(city)}\n\n🥷🏻 {tag}{suffix}")
-
     header = "✅АКТУАЛЬНО✅"
     if bool(row_get(ad, "is_promoted", 0)):
         header = "🔥 ТОП\n" + header
     tags_line = " ".join(t for t in (hashtag(section), hashtag(category), hashtag(subcat)) if t)
-    head = (f"{header}\n{tags_line}\n{hashtag(city)}\n\n"
-            f"{kind}\n\n📦 {model}\n\n")
+    head = (f"{header}\n{tags_line}\n{hashtag(city)}\n\n{kind}\n\n📦 {model}\n\n")
     if size_val and size_val != "—":
         head += f"{size_label(section)}: {size_val}\n\n"
     tail = f"\n\n🇷🇺{city}\n💸{price}\n🚛{delivery}\n\n🥷🏻"
@@ -738,7 +721,6 @@ async def safe_answer(callback: types.CallbackQuery, text: str = None,
 
 
 async def ensure_favorites_table():
-    """Гарантирует существование таблицы favorites даже после восстановления из бэкапа."""
     try:
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("""CREATE TABLE IF NOT EXISTS favorites (
@@ -795,7 +777,6 @@ async def init_db():
         await db.execute("""CREATE TABLE IF NOT EXISTS news_settings(
             key TEXT PRIMARY KEY, value TEXT)""")
         await db.commit()
-
         async with db.execute("PRAGMA table_info(listings)") as cur:
             existing = {r[1] for r in await cur.fetchall()}
         required = {
@@ -815,7 +796,6 @@ async def init_db():
                     await db.commit()
                 except sqlite3.OperationalError as e:
                     log(f"ALTER {col} failed:", e)
-
         async with db.execute("PRAGMA table_info(users)") as cur:
             ucols = {r[1] for r in await cur.fetchall()}
         for col, ctype in (("verified", "INTEGER DEFAULT 0"), ("blocked", "INTEGER DEFAULT 0"),
@@ -827,7 +807,6 @@ async def init_db():
                     await db.commit()
                 except sqlite3.OperationalError:
                     pass
-
         await db.execute("CREATE INDEX IF NOT EXISTS idx_listings_user ON listings(user_id, status)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_subs_user ON subscriptions(user_id)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_favorites_user ON favorites(user_id)")
@@ -1013,9 +992,8 @@ def favorites_menu_kb():
     ])
 
 
-PROMOTE_TEXT = ("🚀 Поднятие объявления в топ\n\n"
-                "Объявление будет закреплено в своём канале на 7 дней с пометкой 🔥 ТОП.\n\n"
-                "Выберите способ оплаты:")
+PROMOTE_TEXT = ("🚀 Поднятие объявления в топ\nОбъявление будет закреплено в своём канале "
+                "на 7 дней с пометкой 🔥 ТОП.\nВыберите способ оплаты:")
 
 
 def promote_pay_kb():
@@ -1027,12 +1005,12 @@ def promote_pay_kb():
 
 
 SECTION_PROMPT = (
-    "Выберите раздел, к которому относится товар:\n\n"
+    "Выберите раздел, к которому относится товар:\n"
     "📱 Электроника — телефоны, планшеты, ноутбуки, аудио, запчасти, услуги\n"
     "👕 Одежда — верхняя одежда, плечевые и поясные изделия, головные уборы и аксессуары\n"
     "🎨 Искусство — живопись, фигурки, книги, ручная работа")
 ELECTRONICS_PROMPT = (
-    "Выберите тип устройства — для каждого есть подсказка:\n\n"
+    "Выберите тип устройства — для каждого есть подсказка:\n"
     "📱 Телефон — кнопочные, сенсорные, раскладушки (Nokia, iPhone, Samsung)\n"
     "📲 Планшет — iPad, Xiaomi pad, Samsung pad\n"
     "💻 Ноутбук — нетбук, лэптоп, ноутбук (Asus, Dell и др)\n"
@@ -1041,38 +1019,38 @@ ELECTRONICS_PROMPT = (
     "🔨 Услуги — ремонт техники\n"
     "🎮 Прочее — Xbox, игры, телевизор и тд")
 PHOTOS_PROMPT = (
-    "📸Фотографии\n\nПокажите фото товара, которое сейчас опубликуете.\n\n"
-    "Фото обязательно! До 10 штук.\n\n"
-    "Фото должны быть настоящими, а не из интернета, иначе отклоним запрос на публикацию.\n\n"
+    "📸Фотографии\nПокажите фото товара, которое сейчас опубликуете.\n"
+    "Фото обязательно! До 10 штук.\n"
+    "Фото должны быть настоящими, а не из интернета, иначе отклоним запрос на публикацию.\n"
     "Как отправили всё, что хотели опубликовать — нажмите «✅ Готово!»")
 FORM_INTRO = (
     "Нужно выбрать, что ты хочешь сделать с товаром.\n"
-    "Далее — по пунктам: раздел, тип товара, описание, цена, город, доставка, фото товара.\n\n"
+    "Далее — по пунктам: раздел, тип товара, описание, цена, город, доставка, фото товара.\n"
     "Отмена любых действий: /cancel")
 
 
 def category_prompt(section):
-    return ELECTRONICS_PROMPT if section == "Электроника" else f"{section}.\n\nВыберите категорию:"
+    return ELECTRONICS_PROMPT if section == "Электроника" else f"{section}.\nВыберите категорию:"
 
 
 def name_step_content(data):
     subcat = data.get("subcategory")
     prefix = f"{data.get('category')} → {subcat}" if subcat else (data.get("category") or "—")
     back = "back_to_subcategory" if subcat else "back_to_category"
-    return f"{prefix}.\n\n{name_prompt(get_section(data))}", step_kb(back)
+    return f"{prefix}.\n{name_prompt(get_section(data))}", step_kb(back)
 
 
 def memory_step_content(data):
-    return (f"{form_label(data)}, 💾Память\n\nНапишите память устройства, формат ОЗУ/ПЗУ.\n"
+    return (f"{form_label(data)}, 💾Память\nНапишите память устройства, формат ОЗУ/ПЗУ.\n"
             "Без текста Гб и без лишних символов."), step_kb("back_to_model")
 
 
 def size_step_content(data):
     label = form_label(data)
     if get_section(data) == "Одежда":
-        return (f"{label}, 📏Размер\n\nУкажите точный размер одежды: "
+        return (f"{label}, 📏Размер\nУкажите точный размер одежды: "
                 "XS, S, M, L, XL, 2XL, 3XL, 4XL и так далее."), size_kb()
-    return (f"{label}, 📐Размер изделия\n\nУкажите размер изделия как в примере: "
+    return (f"{label}, 📐Размер изделия\nУкажите размер изделия как в примере: "
             "12/10/11 или 12/10 см или м (в зависимости от размеренности)."), step_kb("back_to_model")
 
 
@@ -1205,7 +1183,7 @@ class AdminErrorMiddleware(BaseMiddleware):
                 try:
                     await bot.send_message(
                         ADMIN_ID,
-                        f"⚠️ Ошибка в боте\n\nUser: <code>{uid}</code>\n"
+                        f"⚠️ Ошибка в боте\nUser: <code>{uid}</code>\n"
                         f"<code>{escape_html(scrub(e))}</code>\n\n<pre>{escape_html(tb)}</pre>",
                         parse_mode="HTML")
                 except Exception:
@@ -1240,7 +1218,7 @@ async def cmd_sudo(message: types.Message):
             try:
                 await bot.send_message(
                     ADMIN_ID,
-                    "⛔ 3 неверных PIN подряд.\n\nЕсли это не вы — аккаунт может быть "
+                    "⛔ 3 неверных PIN подряд.\nЕсли это не вы — аккаунт может быть "
                     "скомпрометирован.\nРекомендую: /panic on, сменить ADMIN_PIN в Render, "
                     "завершить чужие сеансы Telegram.", parse_mode="HTML")
             except Exception:
@@ -1279,7 +1257,7 @@ async def cmd_security(message: types.Message):
     fails, _ = PIN_FAILS.get(ADMIN_ID, [0, 0])
     tg_backup = "✅" if BACKUP_CHAT_ID else "❌"
     await message.answer(
-        "🔐 Состояние защиты\n\n"
+        "🔐 Состояние защиты\n"
         f"Вебхук-секрет: ✅ задан ({len(WEBHOOK_SECRET)} симв.)\n"
         f"Щит вебхука: ✅ включён (бан IP после {WEBHOOK_BAD_LIMIT} ошибок)\n"
         f"Проверка IP Telegram: {'✅ вкл' if WEBHOOK_CHECK_IP else '⬜ выкл'}\n"
@@ -1290,7 +1268,7 @@ async def cmd_security(message: types.Message):
         "Фильтр callback: ✅ включён\n"
         f"Аудит-канал: {'✅ ' + str(AUDIT_CHAT_ID) if AUDIT_CHAT_ID else '❌ не задан'}\n"
         f"Шифрование бэкапов: {'✅ включено' if (BACKUP_PASSWORD and CRYPTO_OK) else '❌ выключено'}\n"
-        f"Telegram-хранилище: {tg_backup} {BACKUP_CHAT_ID or '(BACKUP_CHAT_ID не задан)'}\n"
+        f"Telegram-хранилище: {tg_backup} {BACKUP_CHAT_ID or '(не задан)'}\n"
         "Проверка платежей у Telegram: ✅ включена\n"
         f"Авто-закрытие: {SUSPICIOUS_LIMIT} событий за {SUSPICIOUS_WINDOW // 60} мин\n"
         "Лимит сообщений: ✅ 0.7/сек, всплеск 6\n"
@@ -1321,7 +1299,7 @@ async def cmd_chatid(message: types.Message):
     await message.answer(
         "Как узнать ID канала:\n"
         "• <code>/chatid @username</code> — если у канала есть юзернейм\n"
-        "• перешлите пост из канала сюда и отправьте /chatid ответом на него\n\n"
+        "• перешлите пост из канала сюда и отправьте /chatid ответом на него\n"
         f"Текущий чат: <code>{message.chat.id}</code>", parse_mode="HTML")
 
 
@@ -1331,7 +1309,7 @@ async def cmd_backup_status(message: types.Message):
         return
     if BACKUP_CHAT_ID is None:
         await message.answer(
-            "❌ Telegram-хранилище не настроено\n\n"
+            "❌ Telegram-хранилище не настроено\n"
             "1. Создайте приватный канал\n"
             "2. Добавьте бота админом (отправка + закрепление)\n"
             "3. Узнайте ID: /chatid @username\n"
@@ -1341,19 +1319,18 @@ async def cmd_backup_status(message: types.Message):
         chat = await bot.get_chat(BACKUP_CHAT_ID)
         pinned = getattr(chat, "pinned_message", None)
         doc = getattr(pinned, "document", None) if pinned else None
-        info = (f"Канал: {escape_html(chat.title or '—')}\n"
-                f"ID: <code>{chat.id}</code>\n\n")
+        info = f"Канал: {escape_html(chat.title or '—')}\nID: <code>{chat.id}</code>\n"
         if doc:
-            info += (f"📌 Закреплённый бэкап:\n"
+            info += (f"\n📌 Закреплённый бэкап:\n"
                      f"• файл: <code>{escape_html(doc.file_name or '—')}</code>\n"
                      f"• размер: {(doc.file_size or 0)//1024} КБ\n"
-                     f"• дата: {(pinned.date.strftime('%d.%m.%Y %H:%M') if pinned.date else '—')}\n\n"
+                     f"• дата: {(pinned.date.strftime('%d.%m.%Y %H:%M') if pinned.date else '—')}\n"
                      "✅ Автовосстановление готово")
         else:
-            info += "⚠️ Закреплённого бэкапа нет.\nВыполните /sudo PIN → /backup"
+            info += "\n⚠️ Закреплённого бэкапа нет.\nВыполните /sudo PIN → /backup"
         await message.answer(info, parse_mode="HTML")
     except Exception as e:
-        await message.answer(f"❌ Канал недоступен: <code>{escape_html(scrub(e))}</code>\n\n"
+        await message.answer(f"❌ Канал недоступен: <code>{escape_html(scrub(e))}</code>\n"
                              "Проверьте, что бот — админ канала.", parse_mode="HTML")
 
 
@@ -1391,8 +1368,7 @@ async def show_main_menu(message: types.Message, user_id: int = None, first_name
             balance = row[0] if row else 0
     balance_text = f"\n📦 Баланс постов: {balance}" if balance > 0 else ""
     await message.answer(
-        f"Добрый день, {name}!\n\n"
-        f"JustTrade — электроника, одежда и искусство в одном месте;)\n\n"
+        f"Добрый день, {name}!\nJustTrade — электроника, одежда и искусство в одном месте;)\n"
         f"Ваши объявления: {count}{balance_text}", reply_markup=main_menu_kb())
 
 
@@ -1421,14 +1397,13 @@ async def cmd_my_lots(message: types.Message):
 
 @dp.message(Command("subs"))
 async def cmd_subs(message: types.Message):
-    await message.answer("🔔 Подписки на новые объявления\n\n"
-                         "Работают по всем разделам: Электроника, Одежда, Искусство.",
+    await message.answer("🔔 Подписки на новые объявления\nРаботают по всем разделам.",
                          reply_markup=subscriptions_menu_kb(), parse_mode="HTML")
 
 
 @dp.message(Command("help"))
 async def cmd_help(message: types.Message):
-    await message.answer("❓ Помощь\n\nВыберите раздел:",
+    await message.answer("❓ Помощь\nВыберите раздел:",
                          reply_markup=help_menu_kb(with_back=False), parse_mode="HTML")
 
 
@@ -1499,7 +1474,7 @@ async def build_profile_text(user_id: int, first_name: str, username: str) -> st
     return (f"👤 {escape_html(first_name)}{' ✅' if verified else ''}\n"
             f"Профиль в JustTrade создан {first_seen}\n"
             f"Объявления: {active} актуально\nПродано: {sold}\nВсего выставлено: {total}\n"
-            f"Телеграмм: {f'@{username}' if username else 'нет'}{balance_text}{fav_text}\n\n"
+            f"Телеграмм: {f'@{username}' if username else 'нет'}{balance_text}{fav_text}\n"
             f"Сейчас в каналах:\n{lines or 'нет активных объявлений'}")
 
 
@@ -1532,7 +1507,7 @@ async def _send_my_ads(target_message: types.Message, user_id: int):
         async with db.execute("SELECT post_balance FROM users WHERE user_id=?", (user_id,)) as cur:
             row = await cur.fetchone()
             balance = row[0] if row else 0
-    balance_text = f"\n\n📦 Баланс постов: {balance}" if balance > 0 else ""
+    balance_text = f"\n📦 Баланс постов: {balance}" if balance > 0 else ""
     if not ads:
         await target_message.answer(f"У вас нет активных объявлений.{balance_text}",
                                     reply_markup=main_menu_kb())
@@ -1549,7 +1524,7 @@ async def _send_my_ads(target_message: types.Message, user_id: int):
                                             callback_data=f"promote_lot_{ad['id']}")])
     kb.append([InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")])
     await target_message.answer(
-        f"📃 Мои объявления\n{len(ads)} в каналах\n\n{lines}{balance_text}\n\n"
+        f"📃 Мои объявления\n{len(ads)} в каналах\n{lines}{balance_text}\n"
         "Нажми на объявление ниже — там все функции.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
 
@@ -1563,8 +1538,12 @@ async def cb_my_ads(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "search_menu")
 async def cb_search_menu(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
-    await safe_edit_or_caption(callback.message, "🔍 Поиск объявлений\n\nВыберите тип поиска:",
-                               search_menu_kb())
+    try:
+        await callback.message.answer("🔍 Поиск объявлений\nВыберите тип поиска:",
+                                      reply_markup=search_menu_kb())
+    except Exception:
+        await bot.send_message(callback.from_user.id, "🔍 Поиск объявлений",
+                               reply_markup=search_menu_kb())
     await safe_answer(callback)
 
 
@@ -1614,8 +1593,7 @@ async def cb_search_city(callback: types.CallbackQuery, state: FSMContext):
 async def cb_search_price(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(AdForm.searching)
     await state.update_data(search_type="price")
-    await safe_edit_or_caption(callback.message,
-                               "💸 Введите максимальную цену (например, «50000»):",
+    await safe_edit_or_caption(callback.message, "💸 Введите максимальную цену (например, «50000»):",
                                step_kb("search_menu"))
     await safe_answer(callback)
 
@@ -1646,8 +1624,7 @@ async def _run_search(target_message: types.Message, stype: str, value):
                    "ORDER BY created_at DESC LIMIT 10")
             params, title = (f"%{value.lower()}%",), f"🔍 Поиск: «{escape_html(value)}»"
         elif stype == "section":
-            sql = ("SELECT * FROM listings WHERE status='ACTIVE' AND section=? "
-                   "ORDER BY created_at DESC LIMIT 10")
+            sql = "SELECT * FROM listings WHERE status='ACTIVE' AND section=? ORDER BY created_at DESC LIMIT 10"
             params, title = (value,), f"📱 Раздел: {escape_html(value)}"
         elif stype == "city":
             sql = ("SELECT * FROM listings WHERE status='ACTIVE' AND LOWER(city) LIKE ? "
@@ -1660,8 +1637,7 @@ async def _run_search(target_message: types.Message, stype: str, value):
                 await target_message.answer("❌ Введите цену цифрами.")
                 return
             sql = ("SELECT * FROM listings WHERE status='ACTIVE' AND "
-                   "CAST(REPLACE(price, ' ', '') AS INTEGER) <= ? "
-                   "ORDER BY created_at DESC LIMIT 10")
+                   "CAST(REPLACE(price, ' ', '') AS INTEGER) <= ? ORDER BY created_at DESC LIMIT 10")
             params, title = (max_price,), f"💸 До {max_price} руб."
         elif stype == "all":
             sql = "SELECT * FROM listings WHERE status='ACTIVE' ORDER BY created_at DESC LIMIT 10"
@@ -1671,7 +1647,7 @@ async def _run_search(target_message: types.Message, stype: str, value):
         async with db.execute(sql, params) as cur:
             ads = await cur.fetchall()
     if not ads:
-        await target_message.answer(f"{title}\n\nНичего не найдено.", reply_markup=main_menu_kb())
+        await target_message.answer(f"{title}\nНичего не найдено.", reply_markup=main_menu_kb())
         return
     lines, kb = [], []
     for ad in ads:
@@ -1683,7 +1659,7 @@ async def _run_search(target_message: types.Message, stype: str, value):
             callback_data=f"lot_{ad['id']}")])
     kb.append([InlineKeyboardButton(text="🔍 Новый поиск", callback_data="search_menu")])
     kb.append([InlineKeyboardButton(text="🏡 В главное меню", callback_data="main_menu")])
-    await target_message.answer(f"{title}\nНайдено: {len(ads)}\n\n" + "\n".join(lines),
+    await target_message.answer(f"{title}\nНайдено: {len(ads)}\n" + "\n".join(lines),
                                 reply_markup=InlineKeyboardMarkup(inline_keyboard=kb),
                                 parse_mode="HTML")
 
@@ -1693,15 +1669,23 @@ async def _run_search(target_message: types.Message, stype: str, value):
 async def cb_favorites_menu(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
     await ensure_favorites_table()
-    await safe_edit_or_caption(callback.message,
-                               "⭐️ Избранное\n\nСохраняйте объявления, чтобы не потерять.",
-                               favorites_menu_kb())
+    log(f"favorites_menu: user={callback.from_user.id}")
+    text = "⭐️ Избранное\nСохраняйте объявления, чтобы не потерять."
+    try:
+        await callback.message.answer(text, reply_markup=favorites_menu_kb())
+    except Exception as e:
+        log("favorites_menu answer failed:", e)
+        try:
+            await bot.send_message(callback.from_user.id, text, reply_markup=favorites_menu_kb())
+        except Exception:
+            pass
     await safe_answer(callback)
 
 
 @dp.callback_query(F.data == "fav_list")
 async def cb_fav_list(callback: types.CallbackQuery):
     await ensure_favorites_table()
+    log(f"fav_list: user={callback.from_user.id}")
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
@@ -1712,10 +1696,14 @@ async def cb_fav_list(callback: types.CallbackQuery):
             (callback.from_user.id,)) as cur:
             favs = await cur.fetchall()
     if not favs:
-        await safe_edit_or_caption(callback.message, "⭐️ У вас пока нет избранных объявлений.",
-                                   InlineKeyboardMarkup(inline_keyboard=[
-                                       [InlineKeyboardButton(text="🔍 Поиск", callback_data="search_menu")],
-                                       [InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")]]))
+        try:
+            await callback.message.answer(
+                "⭐️ У вас пока нет избранных объявлений.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="🔍 Поиск", callback_data="search_menu")],
+                    [InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")]]))
+        except Exception:
+            await bot.send_message(callback.from_user.id, "⭐️ У вас пока нет избранных объявлений.")
         await safe_answer(callback)
         return
     lines, kb = [], []
@@ -1726,20 +1714,20 @@ async def cb_fav_list(callback: types.CallbackQuery):
         name = escape_html(row_get(f, "model", "—"))
         if link:
             lines.append(f"{status_mark} {section_icon(get_section(f))} "
-                         f"<a href=\"{link}\">{name}</a> — "
-                         f"{escape_html(row_get(f, 'price', '—'))} руб.")
+                         f"<a href=\"{link}\">{name}</a> — {escape_html(row_get(f,'price','—'))} руб.")
         else:
             lines.append(f"{status_mark} {section_icon(get_section(f))} {name} — "
-                         f"{escape_html(row_get(f, 'price', '—'))} руб.")
+                         f"{escape_html(row_get(f,'price','—'))} руб.")
         kb.append([InlineKeyboardButton(text=f"❌ {name[:25]}",
                                         callback_data=f"unsave_{f['listing_id']}")])
     kb.append([InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")])
-    await safe_edit_or_caption(callback.message,
-                               f"⭐️ Избранное ({len(favs)})\n\n"
-                               "✅ — актуально, ❌ — снято с продажи\n\n"
-                               + "\n".join(lines) +
-                               "\n\nНажмите, чтобы удалить:",
-                               InlineKeyboardMarkup(inline_keyboard=kb), parse_mode="HTML")
+    try:
+        await callback.message.answer(
+            f"⭐️ Избранное ({len(favs)})\n✅ — актуально, ❌ — снято с продажи\n"
+            + "\n".join(lines) + "\nНажмите, чтобы удалить:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=kb), parse_mode="HTML")
+    except Exception:
+        await bot.send_message(callback.from_user.id, f"⭐️ Избранное ({len(favs)})")
     await safe_answer(callback)
 
 
@@ -1762,11 +1750,9 @@ async def cb_save(callback: types.CallbackQuery):
                              (callback.from_user.id, listing_id, utc_now().isoformat()))
             await db.commit()
             log(f"⭐️ Сохранено: user={callback.from_user.id}, listing={listing_id}")
-            await audit(f"⭐️ Сохранено: <code>{callback.from_user.id}</code> → #{listing_id}")
             await safe_answer(callback, "⭐️ Добавлено в избранное", show_alert=True)
         except sqlite3.IntegrityError:
             await safe_answer(callback, "Уже в избранном.")
-            return
         except Exception as e:
             log("cb_save error:", e)
             await safe_answer(callback, "Ошибка сохранения. Попробуйте ещё раз.", show_alert=True)
@@ -1800,8 +1786,7 @@ async def cb_publish(callback: types.CallbackQuery):
 async def cb_pub_package(callback: types.CallbackQuery):
     await safe_edit_or_caption(
         callback.message,
-        "📦 Пакеты объявлений\n\n"
-        "Купите пакет и публикуйте без доплаты:\n"
+        "📦 Пакеты объявлений\nКупите пакет и публикуйте без доплаты:\n"
         "• 3 поста за 60⭐️ (−15%)\n• 5 постов за 90⭐️ (−28%)\n• 10 постов за 150⭐️ (−40%)\n"
         "Баланс виден в профиле. При публикации списывается 1 пост вместо звёзд.",
         package_kb())
@@ -1861,7 +1846,7 @@ async def cb_pub_paid(callback: types.CallbackQuery, state: FSMContext):
     await state.update_data(paid_context="new", moderation_sent=False)
     await safe_edit_or_caption(
         callback.message,
-        "Объявление будет выставлено на 7 дней, после окончания срока его можно продлить.\n\n"
+        "Объявление будет выставлено на 7 дней, после окончания срока его можно продлить.\n"
         "Выберите способ оплаты:",
         InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="25⭐️", callback_data="pay_stars")],
@@ -2029,9 +2014,8 @@ async def cb_verify_start(callback: types.CallbackQuery, state: FSMContext):
     await state.update_data(paid_context="verify", donatepay_pending=False)
     await safe_edit_or_caption(
         callback.message,
-        "🛡 Верификация продавца\n\n"
-        "Галочка «✅ Проверенный продавец» появится в профиле и во всех объявлениях.\n"
-        "Выберите способ оплаты:",
+        "🛡 Верификация продавца\nГалочка «✅ Проверенный продавец» появится в профиле "
+        "и во всех объявлениях.\nВыберите способ оплаты:",
         InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="25⭐️", callback_data="verify_stars")],
             [InlineKeyboardButton(text="25💸", callback_data="verify_donatepay")],
@@ -2597,8 +2581,7 @@ async def photos_done(callback: types.CallbackQuery, state: FSMContext):
     section = get_section(data)
     tags = " ".join(t for t in (hashtag(section), hashtag(data.get("category")),
                                 hashtag(data.get("subcategory"))) if t)
-    text = ("🔍Предпросмотр\nПроверь текст и вложения на наличие ошибок. "
-            "Если всё нормально — отправь на модерацию.\n"
+    text = ("🔍Предпросмотр\nПроверь текст и вложения. Если всё нормально — отправь на модерацию.\n"
             f"✅АКТУАЛЬНО✅\n{tags}\n{hashtag(data.get('city'))}\n\n"
             f"{ad_type_label(data.get('ad_type'))}\n📦 {data['model']}\n")
     if data.get("memory") and data["memory"] != "—":
@@ -2799,13 +2782,18 @@ async def approve_ad(callback: types.CallbackQuery):
                     saved.append(f"{channel}:{m.message_id}")
                 if not first_ch:
                     first_ch, first_mid = channel, msgs[0].message_id
-                await asyncio.sleep(1)
-                try:
-                    await bot.edit_message_reply_markup(chat_id=channel,
-                                                        message_id=msgs[0].message_id,
-                                                        reply_markup=save_kb)
-                except Exception as e:
-                    log(f"edit reply_markup {channel}/{msgs[0].message_id}:", e)
+                await asyncio.sleep(2)
+                for attempt in range(3):
+                    try:
+                        await bot.edit_message_reply_markup(chat_id=channel,
+                                                            message_id=msgs[0].message_id,
+                                                            reply_markup=save_kb)
+                        break
+                    except Exception as e:
+                        if attempt < 2:
+                            await asyncio.sleep(1)
+                        else:
+                            log(f"edit reply_markup {channel}/{msgs[0].message_id} after 3 attempts:", e)
             else:
                 sent = await bot.send_message(channel, post_text, parse_mode="HTML",
                                               reply_markup=save_kb)
@@ -3660,7 +3648,7 @@ async def inspect_backup(path: str) -> int:
 
 
 async def merge_backup(path: str) -> dict:
-    added = {"listings": 0, "users": 0, "subscriptions": 0}
+    added = {"listings": 0, "users": 0, "subscriptions": 0, "favorites": 0}
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("ATTACH DATABASE ? AS src", (path,))
         try:
@@ -3739,7 +3727,7 @@ async def restore_db(message: types.Message, state: FSMContext):
     await state.update_data(restore_files=[])
     await message.answer(
         "📥 Восстановление базы\n"
-        "1️⃣ Способ 1: «📥 Из канала-хранилища» — автоматически, если настроен BACKUP_CHAT_ID.\n"
+        "1️⃣ Способ 1: «📥 Из канала-хранилища» — автоматически.\n"
         f"2️⃣ Способ 2: пришлите файлы (.db / .dbenc), до {RESTORE_MAX_FILES} шт., "
         f"до {RESTORE_MAX_MB} МБ каждый → «✅ Готово».",
         reply_markup=restore_kb(), parse_mode="HTML")
