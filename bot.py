@@ -3143,7 +3143,7 @@ async def webhook_guard(request, handler):
         if not any(ad in n for n in TELEGRAM_NETS): raise web.HTTPForbidden(text="not telegram")
     if len(_webhook_bad) > 5000: _webhook_bad.clear()
     return await handler(request)
-async def on_startup(b):
+async def on_startup(bot: Bot):
     restored = False
     if not os.path.exists(DB_PATH) or os.path.getsize(DB_PATH) < 1000:
         log("БД нет — восстанавливаю из хранилища…"); restored = await restore_from_telegram(DB_PATH)
@@ -3152,7 +3152,7 @@ async def on_startup(b):
     os.makedirs(BACKUP_DIR, exist_ok=True)
     bu = _env("RENDER_EXTERNAL_URL")
     if bu:
-        await b.set_webhook(f"{bu}/webhook", secret_token=WEBHOOK_SECRET, drop_pending_updates=False); log(f"Webhook: {bu}/webhook")
+        await bot.set_webhook(f"{bu}/webhook", secret_token=WEBHOOK_SECRET, drop_pending_updates=False); log(f"Webhook: {bu}/webhook")
     for s, ch in SECTION_CHANNELS.items(): log(f"{s} → {', '.join(ch)}")
     pok = os.path.exists(MAIN_MENU_PHOTO) or (MAIN_MENU_PHOTO != "logo.jpg" and len(MAIN_MENU_PHOTO) > 20)
     log(f"Защита ✅ | PIN {'✅' if ADMIN_PIN else '❌'} | аудит {'✅' if AUDIT_CHAT_ID else '❌'} | шифр {'✅' if (BACKUP_PASSWORD and CRYPTO_OK) else '❌'} | хранилище {'✅' if BACKUP_CHAT_ID else '❌'} | фото {'✅' if pok else '❌'} | авито {'✅' if AVITO_ACCOUNT_ID else '❌'}")
@@ -3160,7 +3160,7 @@ async def on_startup(b):
         try:
             async with aiosqlite.connect(DB_PATH) as db:
                 async with db.execute("SELECT COUNT(*) FROM listings") as c: n = (await c.fetchone())[0]
-            await b.send_message(ADMIN_ID, f"♻️ База восстановлена.\nОбъявлений: {n}")
+            await bot.send_message(ADMIN_ID, f"♻️ База восстановлена.\nОбъявлений: {n}")
         except Exception: pass
     await audit("🟢 Бот запущен" + (" (база восстановлена)" if restored else ""))
 async def health_check(request): return web.json_response({"status": "ok"})
