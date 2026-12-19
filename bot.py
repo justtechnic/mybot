@@ -313,11 +313,56 @@ def iter_first_posts(ad):
         try: yield ch, int(mid)
         except ValueError: continue
 def iter_all_posts(ad):
-    for pair in [p.strip() for p in (row_get(ad,"message_ids","") or "").split(",") if p.strip()]:
+    for key in ("message_ids", "kb_message_ids"):
+        for pair in [p.strip() for p in (row_get(ad, key, "") or "").split(",") if p.strip()]:
+            if ":" not in pair: continue
+            ch, mid = pair.rsplit(":", 1)
+            try: yield ch, int(mid)
+            except ValueError: continue
+def iter_kb_posts(ad):
+    for pair in [p.strip() for p in (row_get(ad, "kb_message_ids", "") or "").split(",") if p.strip()]:
         if ":" not in pair: continue
         ch, mid = pair.rsplit(":", 1)
         try: yield ch, int(mid)
         except ValueError: continue
+async def ensure_save_kb(ad):
+    ph = [p for p in (row_get(ad, "photos", "") or "").split(",") if p]
+    skb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⭐️ Сохранить", callback_data=f"save_{ad['id']}")]])
+    ok = fail = 0
+    if len(ph) > 1:
+        kb_posts = list(iter_kb_posts(ad))
+        chans = list(dict.fromkeys(ch for ch, _ in iter_first_posts(ad)))
+        if not kb_posts:
+            saved = []
+            for ch in chans:
+                try:
+                    m = await bot.send_message(ch, "⭐️ Сохранить объявление в избранное:", reply_markup=skb)
+                    saved.append(f"{ch}:{m.message_id}"); ok += 1
+                except Exception as e: fail += 1; log(f"kb send {ch}:", e)
+            if saved:
+                async with aiosqlite.connect(DB_PATH) as db:
+                    await db.execute("UPDATE listings SET kb_message_ids=? WHERE id=?", (",".join(saved), ad["id"])); await db.commit()
+            return ok, fail
+        new_ids = []
+        for ch, mid in kb_posts:
+            try:
+                await bot.edit_message_reply_markup(chat_id=ch, message_id=mid, reply_markup=skb); ok += 1; new_ids.append(f"{ch}:{mid}")
+            except Exception as e:
+                if "message is not modified" in str(e).lower(): ok += 1; new_ids.append(f"{ch}:{mid}")
+                else:
+                    try:
+                        m = await bot.send_message(ch, "⭐️ Сохранить объявление в избранное:", reply_markup=skb)
+                        new_ids.append(f"{ch}:{m.message_id}"); ok += 1
+                    except Exception as e2: fail += 1; log(f"kb resend {ch}:", e2)
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE listings SET kb_message_ids=? WHERE id=?", (",".join(new_ids), ad["id"])); await db.commit()
+        return ok, fail
+    for ch, mid in iter_first_posts(ad):
+        try: await bot.edit_message_reply_markup(chat_id=ch, message_id=mid, reply_markup=skb); ok += 1
+        except Exception as e:
+            if "message is not modified" in str(e).lower(): ok += 1
+            else: fail += 1; log(f"kb edit {ch}/{mid}:", e)
+    return ok, fail
 async def edit_post_caption_only_first(ad, caption, parse_mode="HTML"):
     for ch, mid in iter_first_posts(ad):
         try:
@@ -395,7 +440,7 @@ async def init_db():
             "full_caption":"TEXT","ad_type":"TEXT","model":"TEXT","memory":"TEXT","description":"TEXT","price":"TEXT",
             "city":"TEXT","delivery":"TEXT","photos":"TEXT","status":"TEXT DEFAULT 'DRAFT'","created_at":"TIMESTAMP",
             "expires_at":"TIMESTAMP","is_trial":"BOOLEAN DEFAULT 0","channel":"TEXT","message_id":"INTEGER",
-            "reserved_until":"TIMESTAMP"}.items():
+            "reserved_until":"TIMESTAMP","kb_message_ids":"TEXT"}.items():
             if col not in ex:
                 try: await db.execute(f"ALTER TABLE listings ADD COLUMN {col} {ct}"); await db.commit()
                 except sqlite3.OperationalError as e: log(f"ALTER {col}:", e)
@@ -1417,7 +1462,7 @@ async def approve_ad(cb):
     pt = build_post_text(row, author_tag=await get_author_tag(row["user_id"]), author_id=row["user_id"], verified=await is_verified(row["user_id"]))
     ph = [p for p in (row_get(row, "photos", "") or "").split(",") if p]
     skb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⭐️ Сохранить", callback_data=f"save_{lid}")]])
-    saved, fch, fmid, errs = [], "", 0, []
+    saved, kb_saved, fch, fmid, errs = [], [], "", 0, []
     for ch in chans:
         try:
             if len(ph) == 1:
@@ -1428,13 +1473,10 @@ async def approve_ad(cb):
                 msgs = await bot.send_media_group(ch, media=[InputMediaPhoto(media=x, caption=pt if i == 0 else None, parse_mode="HTML" if i == 0 else None) for i, x in enumerate(ph)])
                 for mm in msgs: saved.append(f"{ch}:{mm.message_id}")
                 if not fch: fch, fmid = ch, msgs[0].message_id
-                await asyncio.sleep(3)
-                for att in range(5):
-                    try:
-                        await bot.edit_message_reply_markup(chat_id=ch, message_id=msgs[0].message_id, reply_markup=skb); break
-                    except Exception as e:
-                        if att < 4: await asyncio.sleep(2)
-                        else: log(f"edit rm {ch}/{msgs[0].message_id}:", e)
+                try:
+                    kbm = await bot.send_message(ch, "⭐️ Сохранить объявление в избранное:", reply_markup=skb)
+                    kb_saved.append(f"{ch}:{kbm.message_id}")
+                except Exception as e: log(f"kb send {ch}:", e)
             else:
                 sent = await bot.send_message(ch, pt, parse_mode="HTML", reply_markup=skb)
                 saved.append(f"{ch}:{sent.message_id}")
@@ -1446,7 +1488,7 @@ async def approve_ad(cb):
         except Exception: pass
         return
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE listings SET status='ACTIVE', channel=?, message_id=?, message_ids=?, full_caption=? WHERE id=?", (fch, fmid, ",".join(saved), pt, lid)); await db.commit()
+        await db.execute("UPDATE listings SET status='ACTIVE', channel=?, message_id=?, message_ids=?, kb_message_ids=?, full_caption=? WHERE id=?", (fch, fmid, ",".join(saved), ",".join(kb_saved), pt, lid)); await db.commit()
     await audit(f"✅ Опубликовано #{lid} ({s})")
     try:
         note = ("\n⚠️ Не все каналы: " + scrub("; ".join(errs))) if errs else ""
@@ -1666,12 +1708,7 @@ async def cmd_fix_buttons(m):
         async with db.execute("SELECT * FROM listings WHERE status IN ('ACTIVE','RESERVED') ORDER BY id") as c: ads = await c.fetchall()
     st = await m.answer(f"🔘 Кнопки: 0/{len(ads)}"); ok = fail = 0
     for i, ad in enumerate(ads, 1):
-        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⭐️ Сохранить", callback_data=f"save_{ad['id']}")]])
-        for ch, mid in iter_first_posts(ad):
-            try: await bot.edit_message_reply_markup(chat_id=ch, message_id=mid, reply_markup=kb); ok += 1
-            except Exception as e:
-                if "message is not modified" in str(e).lower(): ok += 1
-                else: fail += 1; log(f"fix_buttons {ch}/{mid}:", e)
+        o, f = await ensure_save_kb(ad); ok += o; fail += f
         await asyncio.sleep(1.0)
         if i % 10 == 0:
             try: await st.edit_text(f"🔘 Кнопки: {i}/{len(ads)}")
@@ -2641,11 +2678,7 @@ async def buttons_loop():
                 db.row_factory = aiosqlite.Row
                 async with db.execute("SELECT * FROM listings WHERE status IN ('ACTIVE','RESERVED') ORDER BY id") as c: ads = await c.fetchall()
             for ad in ads:
-                kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⭐️ Сохранить", callback_data=f"save_{ad['id']}")]])
-                for ch, mid in iter_first_posts(ad):
-                    try: await bot.edit_message_reply_markup(chat_id=ch, message_id=mid, reply_markup=kb)
-                    except Exception as e:
-                        if "message is not modified" not in str(e).lower(): log(f"buttons_loop {ch}/{mid}:", e)
+                await ensure_save_kb(ad)
                 await asyncio.sleep(1.0)
         except Exception as e: log("buttons_loop:", e)
         await asyncio.sleep(6 * 3600)
