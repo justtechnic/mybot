@@ -1,5 +1,5 @@
 # ============ JustTrade bot.py — ЧАСТЬ 1/6 ============
-import os, re, io, json, time, hmac, shutil, hashlib, asyncio, sqlite3
+import os, re, io, json, time, hmac, shutil, hashlib, asyncio, sqlite3, difflib
 import ipaddress, traceback
 import html as _htmlmod
 import xml.etree.ElementTree as ET
@@ -11,7 +11,9 @@ import aiohttp, aiosqlite
 from aiohttp import web
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramNetworkError
 from aiogram.filters import BaseFilter, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -30,10 +32,17 @@ except ImportError:
     AESGCM = None; CRYPTO_OK = False
 
 def utc_now(): return datetime.now(timezone.utc).replace(tzinfo=None)
+def _day_start(): return utc_now().replace(hour=0, minute=0, second=0, microsecond=0)
+def _week_start():
+    d = _day_start(); return d - timedelta(days=d.weekday())
 def _env(name, default=""): return (os.getenv(name) or default).strip()
 
 TOKEN = _env("BOT_TOKEN")
 ADMIN_ID = int(_env("ADMIN_ID", "7614009397"))
+MODERATOR_IDS = {int(x) for x in re.findall(r"\d{5,20}", _env("MODERATOR_IDS"))}
+STAFF_IDS = MODERATOR_IDS | {ADMIN_ID}
+STAFF_WEEKLY_BALANCE = 10
+def is_staff(uid): return uid in STAFF_IDS
 DB_PATH = _env("DB_PATH", "market.db")
 SUPPORT_CONTACT = "@justtechnic1"
 DONATEPAY_PAGE_URL = _env("DONATEPAY_PAGE_URL", "https://new.donatepay.ru/@1409884")
@@ -84,9 +93,10 @@ LIMIT_CITY, LIMIT_KEYWORD, MAX_SUBSCRIPTIONS = 100, 50, 20
 RESTORE_MAX_FILES, RESTORE_MAX_MB = 10, 20
 SUDO_TTL = 300; RESERVE_HOURS = 48
 PACKAGES = {3: {"price": 60, "discount": 15}, 5: {"price": 90, "discount": 28}, 10: {"price": 150, "discount": 40}}
+PACKAGES_RUB = {3: 60, 5: 90, 10: 150}
 MENU_MAIN, MENU_PROFILE, MENU_LOTS = "🏡 Главное меню", "🥷🏻 Профиль", "📚 Мои лоты"
 MENU_BUTTONS = {MENU_MAIN, MENU_PROFILE, MENU_LOTS}
-AD_TYPE_LABELS = {"sell": "💵 Продам", "buy": "🕵🏻 Куплю", "exchange": "🔁 Обменяю"}
+AD_TYPE_LABELS = {"sell": "💵 Продам", "buy": "🕵 Куплю", "exchange": "🔁 Обменяю"}
 def ad_type_label(v): return AD_TYPE_LABELS.get(str(v or "").strip().lower(), "💵 Продам")
 
 NEWS_CHANNEL = _env("NEWS_CHANNEL", "@JustNovelty")
@@ -95,8 +105,7 @@ NEWS_PER_TOPIC = 1; NEWS_MAX_PENDING = 12; NEWS_SUMMARY_MAX = 300; NEWS_TITLE_MA
 NEWS_IMG_MAX = 4*1024*1024; NEWS_HTTP_TIMEOUT = 20; NEWS_COMMON_TAG = "#Новости"
 NEWS_BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
                    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-NEWS_IMG_SKIP = ("logo","icon","favicon","sprite","avatar","pixel","spacer","placeholder",
-                 "gravatar","emoji","smile","1x1","blank")
+NEWS_IMG_SKIP = ("logo","icon","favicon","sprite","avatar","pixel","spacer","placeholder","gravatar","emoji","smile","1x1","blank")
 NEWS_TOPICS = {
     "tech": {"name":"Техника","tag":"#Техника","icon":"📱",
         "feeds":["https://3dnews.ru/news/rss/","https://www.ixbt.com/export/news.rss","https://www.ferra.ru/export/news-rss.xml"],
@@ -111,10 +120,9 @@ NEWS_TOPICS = {
         "feeds":["https://naked-science.ru/feed","https://nplus1.ru/rss","https://techinsider.ru/rss/"],
         "queries":["научное открытие исследование","космос миссия телескоп","археология находка раскопки",
                    "медицина прорыв лечение","природа животные климат","спорт рекорд чемпионат"]}}
-NEWS_BLOCK_WORDS = ("политик","выборы","выборов","кандидат","президент","парламент","депутат","госдум",
-    "кремл","санкц","война","войны","военн","боевы","обстрел","фронт","нато","теракт","переворот",
-    "митинг","протест","министр","правительств","премьер","election","president","parliament",
-    "sanctions","military","missile","troops","nato","coup")
+NEWS_BLOCK_WORDS = ("политик","выборы","кандидат","президент","парламент","депутат","госдум","кремл","санкц",
+    "война","войны","военн","боевы","обстрел","фронт","нато","теракт","переворот","митинг","протест",
+    "министр","правительств","премьер","election","president","parliament","sanctions","military","missile","troops","nato","coup")
 TOPIC_IMAGE_KEYWORDS = {"tech":["гаджет","смартфон","ноутбук"],"fashion":["мода","одежда","fashion"],
     "art":["искусство","картина","музей"],"world":["наука","космос","природа"]}
 PIN_FAILS: Dict[int, list] = {}; PIN_MAX_FAILS = 3; PIN_LOCK_SECONDS = 900
@@ -123,7 +131,18 @@ WEBHOOK_CHECK_IP = _env("WEBHOOK_CHECK_IP", "0") == "1"
 WEBHOOK_BAD_LIMIT = 30; WEBHOOK_BAN_SECONDS = 600
 _webhook_bad: Dict[str, list] = {}
 SUSPICIOUS: Dict[str, list] = {}; SUSPICIOUS_LIMIT = 5; SUSPICIOUS_WINDOW = 600
-bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode="HTML", link_preview_is_disabled=True))
+
+class RetrySession(AiohttpSession):
+    async def make_request(self, bot, method, timeout=None):
+        last = None
+        for attempt in range(4):
+            try: return await super().make_request(bot, method, timeout=timeout)
+            except TelegramNetworkError as e:
+                s = str(e)
+                if not any(w in s for w in ("Cannot connect", "ClientConnectorError", "Server disconnected", "Connection reset")): raise
+                last = e; await asyncio.sleep(1.5 * (attempt + 1))
+        raise last
+bot = Bot(token=TOKEN, session=RetrySession(), default=DefaultBotProperties(parse_mode="HTML", link_preview_is_disabled=True))
 dp = Dispatcher(storage=MemoryStorage())
 
 class AdForm(StatesGroup):
@@ -135,6 +154,10 @@ class AdForm(StatesGroup):
 class NewsEdit(StatesGroup):
     waiting_text = State(); waiting_photo = State()
 class AvitoEdit(StatesGroup):
+    waiting_text = State()
+class LotEdit(StatesGroup):
+    waiting_value = State()
+class ReviewEdit(StatesGroup):
     waiting_text = State()
 
 def scrub(text):
@@ -163,18 +186,17 @@ async def flag_suspicious(kind):
     if cnt == SUSPICIOUS_LIMIT:
         PANIC["on"] = True; PANIC["since"] = utc_now().isoformat()
         await audit(f"🚨 Авто-PANIC: {cnt} событий «{kind}»")
-        try: await bot.send_message(ADMIN_ID, f"🚨 Бот закрыт автоматически.\n{cnt} событий «{kind}».\nОткрыть: /sudo PIN → /panic off")
+        try: await bot.send_message(ADMIN_ID, f"🚨 Бот закрыт автоматически.\nОткрыть: /sudo PIN → /panic off")
         except Exception: pass
 def _derive_key(p, s): return hashlib.pbkdf2_hmac("sha256", p.encode(), s, 200_000, 32)
 def encrypt_file(src, dst, pw):
     salt, nonce = os.urandom(16), os.urandom(12)
-    data = open(src, "rb").read()
-    ct = AESGCM(_derive_key(pw, salt)).encrypt(nonce, data, None)
-    open(dst, "wb").write(b"JTB1" + salt + nonce + ct)
+    ct = AESGCM(_derive_key(pw, salt)).encrypt(nonce, open(src,"rb").read(), None)
+    open(dst,"wb").write(b"JTB1" + salt + nonce + ct)
 def decrypt_file(src, dst, pw):
-    raw = open(src, "rb").read()
+    raw = open(src,"rb").read()
     if not raw.startswith(b"JTB1"): raise ValueError("не зашифрован")
-    open(dst, "wb").write(AESGCM(_derive_key(pw, raw[4:20])).decrypt(raw[20:32], raw[32:], None))
+    open(dst,"wb").write(AESGCM(_derive_key(pw, raw[4:20])).decrypt(raw[20:32], raw[32:], None))
 async def make_snapshot():
     os.makedirs(BACKUP_DIR, exist_ok=True)
     path = os.path.join(BACKUP_DIR, f"snapshot_{utc_now():%Y%m%d_%H%M%S}.db")
@@ -188,8 +210,7 @@ async def send_backup_to_telegram(path, caption):
         try: await bot.pin_chat_message(BACKUP_CHAT_ID, msg.message_id, disable_notification=True)
         except Exception as e: log("pin backup:", e)
         return True
-    except Exception as e:
-        log("❌ Бэкап в канал:", e); return False
+    except Exception as e: log("❌ Бэкап в канал:", e); return False
 async def restore_from_telegram(local_path):
     if BACKUP_CHAT_ID is None: return False
     tmp = None
@@ -206,9 +227,8 @@ async def restore_from_telegram(local_path):
         if is_enc:
             if not (CRYPTO_OK and BACKUP_PASSWORD): return False
             decrypt_file(tmp, local_path, BACKUP_PASSWORD); os.remove(tmp); tmp = None
-        else:
-            shutil.move(tmp, local_path); tmp = None
-        if open(local_path, "rb").read(16) != b"SQLite format 3\x00": raise ValueError("не SQLite")
+        else: shutil.move(tmp, local_path); tmp = None
+        if open(local_path,"rb").read(16) != b"SQLite format 3\x00": raise ValueError("не SQLite")
         return True
     except Exception as e:
         log("❌ Восстановление:", e)
@@ -243,8 +263,7 @@ def size_label(s): return {"Одежда":"📏Размер","Искусство
 def section_icon(s): return {"Одежда":"👕","Искусство":"🎨"}.get(s, "📱")
 def name_prompt(s): return ("Напишите модель устройства или ключевую особенность." if s=="Электроника" else "Напишите название товара или ключевую особенность.")
 def desc_prompt(s, asked=True):
-    if s == "Электроника":
-        return "Теперь описание: внешний вид, состояние, комплектация, ремонты, торг." + ("\nПамять уже указана." if asked else "")
+    if s == "Электроника": return "Теперь описание: внешний вид, состояние, комплектация, ремонты, торг." + ("\nПамять уже указана." if asked else "")
     return "Теперь описание: внешний вид, состояние, комплектация, материалы, торг.\nРазмеры уже указаны."
 def delivery_prompt(s): return f"Отправите ли вы {'устройство' if s=='Электроника' else 'товар'} через транспортную компанию?"
 def make_author_tag(u, f, uid):
@@ -276,8 +295,8 @@ class TextAnswer(BaseFilter):
         t = (m.text or "").strip(); return bool(t) and not t.startswith("/") and t not in MENU_BUTTONS
 class NotInFormState(BaseFilter):
     async def __call__(self, m, state):
-        return await state.get_state() not in (AdForm.uploading_photos.state,
-            AdForm.waiting_for_restore_db.state, NewsEdit.waiting_photo.state, AvitoEdit.waiting_text.state)
+        return await state.get_state() not in (AdForm.uploading_photos.state, AdForm.waiting_for_restore_db.state,
+            NewsEdit.waiting_photo.state, AvitoEdit.waiting_text.state, LotEdit.waiting_value.state, ReviewEdit.waiting_text.state)
 def build_post_text(ad, status="АКТУАЛЬНО", author_tag=None, author_id=None, verified=False, max_len=MAX_CAPTION):
     model, price, city = str(row_get(ad,"model","—")), str(row_get(ad,"price","—")), str(row_get(ad,"city","—"))
     description, delivery = str(row_get(ad,"description","")), str(row_get(ad,"delivery","—"))
@@ -286,9 +305,9 @@ def build_post_text(ad, status="АКТУАЛЬНО", author_tag=None, author_id=
     tag = author_tag or (f'<a href="tg://user?id={author_id}">Продавец</a>' if author_id else escape_html(str(uid)))
     suffix = (" ✅" if status=="ПРОДАНО" else " ✅ Проверенный продавец") if verified else ""
     if status == "ПРОДАНО":
-        return (f"❌ПРОДАНО❌\n{kind}\n📦 {escape_html(model)}\n💸 {escape_html(price)}\n🇷🇺 {escape_html(city)}\n\n🥷🏻 {tag}{suffix}")
+        return f"❌ПРОДАНО❌\n{kind}\n📦 {escape_html(model)}\n💸 {escape_html(price)}\n🇷🇺 {escape_html(city)}\n\n🥷🏻 {tag}{suffix}"
     if status == "ЗАРЕЗЕРВИРОВАНО":
-        return (f"🔒ЗАРЕЗЕРВИРОВАНО🔒\n{kind}\n📦 {escape_html(model)}\n💸 {escape_html(price)}\n🇷🇺 {escape_html(city)}\n\n🥷🏻 {tag}{suffix}")
+        return f"🔒ЗАРЕЗЕРВИРОВАНО🔒\n{kind}\n📦 {escape_html(model)}\n💸 {escape_html(price)}\n🇷🇺 {escape_html(city)}\n\n🥷🏻 {tag}{suffix}"
     header = "✅АКТУАЛЬНО✅"
     if bool(row_get(ad, "is_promoted", 0)): header = "🔥 ТОП\n" + header
     tags = " ".join(t for t in (hashtag(get_section(ad)), hashtag(row_get(ad,"category")), hashtag(subcat)) if t)
@@ -418,11 +437,12 @@ async def init_db():
             user_id INTEGER, ad_type TEXT, section TEXT, category TEXT, subcategory TEXT, model TEXT,
             memory TEXT, description TEXT, price TEXT, city TEXT, delivery TEXT, photos TEXT,
             status TEXT DEFAULT 'DRAFT', created_at TIMESTAMP, expires_at TIMESTAMP, is_trial BOOLEAN DEFAULT 0,
-            channel TEXT, message_id INTEGER, message_ids TEXT, charge_id TEXT, is_promoted INTEGER DEFAULT 0,
-            promoted_until TIMESTAMP, seller_verified INTEGER DEFAULT 0, full_caption TEXT, reserved_until TIMESTAMP)""")
+            channel TEXT, message_id INTEGER, message_ids TEXT, kb_message_ids TEXT, charge_id TEXT,
+            is_promoted INTEGER DEFAULT 0, promoted_until TIMESTAMP, seller_verified INTEGER DEFAULT 0,
+            full_caption TEXT, reserved_until TIMESTAMP, used_balance INTEGER DEFAULT 0, auto_renew_count INTEGER DEFAULT 0, text_hash TEXT)""")
         await db.execute("""CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, first_seen TIMESTAMP,
             verified INTEGER DEFAULT 0, blocked INTEGER DEFAULT 0, banned INTEGER DEFAULT 0, ban_reason TEXT,
-            post_balance INTEGER DEFAULT 0, referrer_id INTEGER)""")
+            post_balance INTEGER DEFAULT 0, referrer_id INTEGER, auto_renew INTEGER DEFAULT 0, notify_fav INTEGER DEFAULT 1, show_in_top INTEGER DEFAULT 1)""")
         await db.execute("""CREATE TABLE IF NOT EXISTS subscriptions (id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL, keyword TEXT NOT NULL, created_at TIMESTAMP)""")
         await db.execute("""CREATE TABLE IF NOT EXISTS payments (charge_id TEXT PRIMARY KEY, user_id INTEGER,
@@ -433,19 +453,27 @@ async def init_db():
             admin_message_id INTEGER, channel_message_id INTEGER, created_at TIMESTAMP)""")
         await db.execute("CREATE TABLE IF NOT EXISTS news_photos(id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT, file_id TEXT, created_at TIMESTAMP)")
         await db.execute("CREATE TABLE IF NOT EXISTS news_settings(key TEXT PRIMARY KEY, value TEXT)")
+        await db.execute("""CREATE TABLE IF NOT EXISTS deals (id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id INTEGER,
+            buyer_id INTEGER, seller_id INTEGER, status TEXT DEFAULT 'REQUESTED', created_at TIMESTAMP, completed_at TIMESTAMP)""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS reviews (id INTEGER PRIMARY KEY AUTOINCREMENT, deal_id INTEGER,
+            author_id INTEGER, target_id INTEGER, rating INTEGER, text TEXT, status TEXT DEFAULT 'PENDING', created_at TIMESTAMP,
+            UNIQUE(deal_id, author_id))""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS price_history (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            listing_id INTEGER, old_price TEXT, new_price TEXT, created_at TIMESTAMP)""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS listing_stats (listing_id INTEGER PRIMARY KEY, views INTEGER DEFAULT 0, impressions INTEGER DEFAULT 0)""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS notify_log (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER, listing_id INTEGER, kind TEXT, created_at TIMESTAMP)""")
         await db.commit()
         async with db.execute("PRAGMA table_info(listings)") as cur: ex = {r[1] for r in await cur.fetchall()}
-        for col, ct in {"section":"TEXT","subcategory":"TEXT","message_ids":"TEXT","charge_id":"TEXT",
-            "is_promoted":"INTEGER DEFAULT 0","promoted_until":"TIMESTAMP","seller_verified":"INTEGER DEFAULT 0",
-            "full_caption":"TEXT","ad_type":"TEXT","model":"TEXT","memory":"TEXT","description":"TEXT","price":"TEXT",
-            "city":"TEXT","delivery":"TEXT","photos":"TEXT","status":"TEXT DEFAULT 'DRAFT'","created_at":"TIMESTAMP",
-            "expires_at":"TIMESTAMP","is_trial":"BOOLEAN DEFAULT 0","channel":"TEXT","message_id":"INTEGER",
-            "reserved_until":"TIMESTAMP","kb_message_ids":"TEXT"}.items():
+        for col, ct in {"kb_message_ids":"TEXT","used_balance":"INTEGER DEFAULT 0","auto_renew_count":"INTEGER DEFAULT 0","text_hash":"TEXT",
+            "reserved_until":"TIMESTAMP","subcategory":"TEXT","message_ids":"TEXT","charge_id":"TEXT","is_promoted":"INTEGER DEFAULT 0",
+            "promoted_until":"TIMESTAMP","seller_verified":"INTEGER DEFAULT 0","full_caption":"TEXT"}.items():
             if col not in ex:
                 try: await db.execute(f"ALTER TABLE listings ADD COLUMN {col} {ct}"); await db.commit()
                 except sqlite3.OperationalError as e: log(f"ALTER {col}:", e)
         async with db.execute("PRAGMA table_info(users)") as cur: uc = {r[1] for r in await cur.fetchall()}
-        for col, ct in (("verified","INTEGER DEFAULT 0"),("blocked","INTEGER DEFAULT 0"),("banned","INTEGER DEFAULT 0"),
+        for col, ct in (("auto_renew","INTEGER DEFAULT 0"),("notify_fav","INTEGER DEFAULT 1"),("show_in_top","INTEGER DEFAULT 1"),
+                        ("verified","INTEGER DEFAULT 0"),("blocked","INTEGER DEFAULT 0"),("banned","INTEGER DEFAULT 0"),
                         ("ban_reason","TEXT"),("post_balance","INTEGER DEFAULT 0"),("referrer_id","INTEGER")):
             if col not in uc:
                 try: await db.execute(f"ALTER TABLE users ADD COLUMN {col} {ct}"); await db.commit()
@@ -487,14 +515,17 @@ def publish_type_kb():
         [InlineKeyboardButton(text="📦 Пакет объявлений", callback_data="pub_package")],
         [InlineKeyboardButton(text="🏡 В главное меню", callback_data="main_menu")]])
 def package_kb():
-    kb = [[InlineKeyboardButton(text=f"{c} постов — {i['price']}⭐️ (−{i['discount']}%)", callback_data=f"pkg_{c}")] for c, i in PACKAGES.items()]
+    kb = []
+    for c, i in PACKAGES.items():
+        kb.append([InlineKeyboardButton(text=f"{c} постов — {i['price']}⭐️", callback_data=f"pkg_{c}"),
+                   InlineKeyboardButton(text=f"{PACKAGES_RUB.get(c, i['price'])}₽", callback_data=f"pkgrub_{c}")])
     kb.append([InlineKeyboardButton(text="↩️ Назад", callback_data="publish")])
     kb.append([InlineKeyboardButton(text="🏡 В главное меню", callback_data="main_menu")])
     return InlineKeyboardMarkup(inline_keyboard=kb)
 def ad_type_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💵 Продажа", callback_data="adtype_sell")],
-        [InlineKeyboardButton(text="🕵🏻 Покупка", callback_data="adtype_buy")],
+        [InlineKeyboardButton(text="🕵 Покупка", callback_data="adtype_buy")],
         [InlineKeyboardButton(text="🔁 Обмен", callback_data="adtype_exchange")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="pub_free")],
         [InlineKeyboardButton(text="🏡 В главное меню", callback_data="main_menu")]])
@@ -565,16 +596,17 @@ def favorites_menu_kb():
         [InlineKeyboardButton(text="📋 Мои избранные", callback_data="fav_list")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")]])
 PROMOTE_TEXT = "🚀 Поднятие объявления в топ\nЗакрепление в канале на 7 дней + пометка 🔥 ТОП.\nВыберите способ оплаты:"
-def promote_pay_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="25⭐️", callback_data="promote_pay_stars")],
-        [InlineKeyboardButton(text="25💸", callback_data="promote_pay_donatepay")],
-        [InlineKeyboardButton(text="↩️ Назад", callback_data="my_ads")]])
+def promote_pay_kb(bal=0):
+    kb = []
+    if bal > 0: kb.append([InlineKeyboardButton(text=f"📦 Из баланса (1 пост, у вас {bal})", callback_data="promote_pay_balance")])
+    kb.append([InlineKeyboardButton(text="25⭐️", callback_data="promote_pay_stars")])
+    kb.append([InlineKeyboardButton(text="25💸", callback_data="promote_pay_donatepay")])
+    kb.append([InlineKeyboardButton(text="↩️ Назад", callback_data="my_ads")])
+    return InlineKeyboardMarkup(inline_keyboard=kb)
 SECTION_PROMPT = ("Выберите раздел:\n📱 Электроника — телефоны, планшеты, ноутбуки, аудио, запчасти, услуги\n"
     "👕 Одежда — верхняя одежда, плечевые и поясные изделия, головные уборы и аксессуары\n"
     "🎨 Искусство — живопись, фигурки, книги, ручная работа")
-ELECTRONICS_PROMPT = ("Выберите тип устройства:\n📱 Телефон — кнопочные, сенсорные, раскладушки\n📲 Планшет — iPad, Xiaomi pad\n"
-    "💻 Ноутбук — нетбук, лэптоп\n🎧 Аудио — наушники, колонки\n🧩 Запчасти/лот — дисплей, АКБ, лот\n🔨 Услуги — ремонт\n🎮 Прочее — Xbox, ТВ")
+ELECTRONICS_PROMPT = ("Выберите тип устройства:\n📱 Телефон\n📲 Планшет\n💻 Ноутбук\n🎧 Аудио\n🧩 Запчасти/лот\n🔨 Услуги\n🎮 Прочее")
 PHOTOS_PROMPT = ("📸Фотографии\nПокажите фото товара. Фото обязательно! До 10 штук.\n"
     "Фото должны быть настоящими, а не из интернета.\nКак отправили всё — нажмите «✅ Готово!»")
 FORM_INTRO = ("Нужно выбрать, что ты хочешь сделать с товаром.\nДалее: раздел, тип, описание, цена, город, доставка, фото.\nОтмена: /cancel")
@@ -587,8 +619,7 @@ def memory_step_content(d):
     return f"{form_label(d)}, 💾Память\nНапишите память устройства, формат ОЗУ/ПЗУ.\nБез текста Гб.", step_kb("back_to_model")
 def size_step_content(d):
     lb = form_label(d)
-    if get_section(d) == "Одежда":
-        return f"{lb}, 📏Размер\nУкажите размер: XS, S, M, L, XL, 2XL и т.д.", size_kb()
+    if get_section(d) == "Одежда": return f"{lb}, 📏Размер\nУкажите размер: XS, S, M, L, XL, 2XL и т.д.", size_kb()
     return f"{lb}, 📐Размер изделия\nУкажите размер как в примере: 12/10/11 или 12/10 см.", step_kb("back_to_model")
 class PrivateOnlyMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data):
@@ -610,12 +641,14 @@ class BanCheckMiddleware(BaseMiddleware):
                 except Exception: pass
             return None
         return await handler(event, data)
-CALLBACK_ALLOWED_PREFIXES = ("publish","pub_free","pub_paid","pub_package","pkg_","free_continue","main_menu",
+CALLBACK_ALLOWED_PREFIXES = ("publish","pub_free","pub_paid","pub_package","pkg_","pkgrub_","free_continue","main_menu",
     "my_ads","profile","help","favorites_menu","ref_menu","subs_menu","sub_add","sub_list","sub_del_","adtype_",
     "sec_","cat_","subcat_","size_","del_","back_to_","photos_done","reset_ad","send_moderation","approve_",
     "reject_","lot_","remove_","renew_","reserve_","unreserve_","confirm_sold_","promote_","pay_","donatepay_done",
     "verify_","dp_","forget_","restore_","news_","nph_","nphdel_","search_","srchsec_","fav_","save_","unsave_",
-    "avito_pub_","avito_edit_","avito_rej_")
+    "avito_pub_","avito_edit_","avito_rej_","editlot_","editf_","lotstats_","tg_autorenew","tg_notifyfav","ref_top",
+    "dealreq_","dealacc_","dealdec_","dealdone_","dealconf_","dealfail_","review_","reviewrate_","rev_ok_","rev_no_",
+    "relist_","reliststars_","relistdp_","relistbal_","modedit_")
 class CallbackGuardMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data):
         if isinstance(event, types.CallbackQuery):
@@ -685,11 +718,8 @@ async def cmd_sudo(m):
         await m.answer(f"⛔ Много попыток. Через {(PIN_LOCK_SECONDS-(now-last))//60+1} мин."); return
     if len(parts) < 2 or not hmac.compare_digest(parts[1].strip(), ADMIN_PIN):
         fails = fails+1 if now-last < PIN_LOCK_SECONDS else 1; PIN_FAILS[ADMIN_ID] = [fails, now]
-        await audit(f"🚫 Неверный PIN ({fails}/{PIN_MAX_FAILS}) от <code>{m.from_user.id}</code>")
-        if fails >= PIN_MAX_FAILS:
-            try: await bot.send_message(ADMIN_ID, "⛔ 3 неверных PIN. Смените PIN и завершите сеансы.")
-            except Exception: pass
-            await m.answer(f"⛔ PIN заблокирован на {PIN_LOCK_SECONDS//60} мин.")
+        await audit(f"🚫 Неверный PIN ({fails}/{PIN_MAX_FAILS})")
+        if fails >= PIN_MAX_FAILS: await m.answer(f"⛔ PIN заблокирован на {PIN_LOCK_SECONDS//60} мин.")
         else: await m.answer(f"❌ Неверный PIN. Осталось: {PIN_MAX_FAILS-fails}")
         return
     PIN_FAILS.pop(ADMIN_ID, None); _sudo_until[ADMIN_ID] = time.time()+SUDO_TTL
@@ -708,12 +738,9 @@ async def cmd_panic(m):
 async def cmd_security(m):
     if m.from_user.id != ADMIN_ID: return
     fails, _ = PIN_FAILS.get(ADMIN_ID, [0, 0])
-    await m.answer("🔐 Защита\n"
-        f"Секрет: ✅ ({len(WEBHOOK_SECRET)})\nЩит вебхука: ✅\n"
-        f"PIN: {'✅' if ADMIN_PIN else '❌'} (попыток {fails}/{PIN_MAX_FAILS})\n"
+    await m.answer(f"🔐 Защита\nСекрет ✅\nPIN: {'✅' if ADMIN_PIN else '❌'} ({fails}/{PIN_MAX_FAILS})\n"
         f"/sudo: {'🔓' if is_sudo(ADMIN_ID) else '🔒'}\nPanic: {'🔴' if PANIC['on'] else '🟢'}\n"
-        f"Аудит: {'✅' if AUDIT_CHAT_ID else '❌'}\nШифр: {'✅' if (BACKUP_PASSWORD and CRYPTO_OK) else '❌'}\n"
-        f"Хранилище: {'✅' if BACKUP_CHAT_ID else '❌'}\nЛимиты: {MAX_PENDING} модер / {MAX_PER_DAY} сутки")
+        f"Аудит: {'✅' if AUDIT_CHAT_ID else '❌'}\nШифр: {'✅' if (BACKUP_PASSWORD and CRYPTO_OK) else '❌'}\nХранилище: {'✅' if BACKUP_CHAT_ID else '❌'}")
 @dp.message(Command("chatid"))
 async def cmd_chatid(m):
     if m.from_user.id != ADMIN_ID: return
@@ -732,14 +759,12 @@ async def cmd_chatid(m):
 @dp.message(Command("backup_status"))
 async def cmd_backup_status(m):
     if m.from_user.id != ADMIN_ID: return
-    if BACKUP_CHAT_ID is None:
-        await m.answer("❌ Хранилище не настроено.\nКанал → бот админом → /chatid → BACKUP_CHAT_ID в Render"); return
+    if BACKUP_CHAT_ID is None: await m.answer("❌ Хранилище не настроено."); return
     try:
         c = await bot.get_chat(BACKUP_CHAT_ID); pin = getattr(c, "pinned_message", None)
         doc = getattr(pin, "document", None) if pin else None
         info = f"Канал: {escape_html(c.title or '—')}\nID: <code>{c.id}</code>\n"
-        info += (f"\n📌 Бэкап: {escape_html(doc.file_name or '—')}, {(doc.file_size or 0)//1024} КБ\n✅ Автовосстановление готово"
-                 if doc else "\n⚠️ Закрепа нет. /sudo PIN → /backup")
+        info += (f"\n📌 Бэкап: {escape_html(doc.file_name or '—')}, {(doc.file_size or 0)//1024} КБ\n✅ готово" if doc else "\n⚠️ Закрепа нет. /sudo → /backup")
         await m.answer(info)
     except Exception as e: await m.answer(f"❌ {escape_html(scrub(e))}")
 @dp.message(Command("ref"))
@@ -750,7 +775,7 @@ async def cmd_ref(m):
         async with db.execute("SELECT COUNT(*) FROM users WHERE referrer_id=?", (uid,)) as c: inv = (await c.fetchone())[0]
         async with db.execute("SELECT post_balance FROM users WHERE user_id=?", (uid,)) as c: r = await c.fetchone()
         bal = r[0] if r else 0
-    await m.answer(f"🎁 Реферальная программа\nСсылка: <code>{link}</code>\n👥 Приглашено: {inv}\n📦 Баланс: {bal}\nЗа друга +1 пост.")
+    await m.answer(f"🎁 Реферальная программа\nСсылка: <code>{link}</code>\n👥 {inv}\n📦 {bal}\nЗа друга +1 пост.")
 @dp.callback_query(F.data == "ref_menu")
 async def cb_ref_menu(cb):
     uid = cb.from_user.id; me = await bot.get_me()
@@ -758,7 +783,7 @@ async def cb_ref_menu(cb):
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT COUNT(*) FROM users WHERE referrer_id=?", (uid,)) as c: inv = (await c.fetchone())[0]
     await safe_answer(cb)
-    try: await bot.send_message(uid, f"🎁 Пригласите друга!\n<code>{link}</code>\n👥 Приглашено: {inv}\nЗа друга +1 пост.")
+    try: await bot.send_message(uid, f"🎁 Пригласите друга!\n<code>{link}</code>\n👥 {inv}\nЗа друга +1 пост.")
     except Exception as e: log("ref_menu:", e)
 @dp.message(F.photo, F.chat.type == ChatType.PRIVATE, NotInFormState())
 async def show_file_id(m):
@@ -814,7 +839,7 @@ async def cmd_profile(m): await _send_profile(m, m.from_user)
 @dp.message(Command("my_lots"))
 async def cmd_my_lots(m): await _send_my_ads(m, m.from_user.id)
 @dp.message(Command("subs"))
-async def cmd_subs(m): await m.answer("🔔 Подписки на новые объявления", reply_markup=subscriptions_menu_kb())
+async def cmd_subs(m): await m.answer("🔔 Подписки", reply_markup=subscriptions_menu_kb())
 @dp.message(Command("help"))
 async def cmd_help(m): await m.answer("❓ Помощь", reply_markup=help_menu_kb(False))
 @dp.message(F.text == MENU_MAIN)
@@ -844,8 +869,7 @@ async def build_profile_text(uid, first_name, username):
     lines = ""
     for ad in ads:
         nm = escape_html(row_get(ad, "model", "—")); ch, mid = row_get(ad, "channel"), row_get(ad, "message_id")
-        lines += (f'{section_icon(get_section(ad))} <a href="https://t.me/{str(ch).lstrip("@")}/{mid}">{nm}</a>\n'
-                  if ch and mid else f"{section_icon(get_section(ad))} {nm}\n")
+        lines += (f'{section_icon(get_section(ad))} <a href="https://t.me/{str(ch).lstrip("@")}/{mid}">{nm}</a>\n' if ch and mid else f"{section_icon(get_section(ad))} {nm}\n")
     bt = f"\n📦 Баланс: {bal}" if bal > 0 else ""; ft = f"\n⭐️ В избранном: {fav}" if fav > 0 else ""
     rt = f"\n🎁 Приглашено: {inv}" if inv > 0 else ""
     return (f"👤 {escape_html(first_name)}{' ✅' if ver else ''}\nПрофиль создан {fs}\n"
@@ -853,10 +877,18 @@ async def build_profile_text(uid, first_name, username):
             f"Телеграмм: {f'@{username}' if username else 'нет'}{bt}{ft}{rt}\nСейчас в каналах:\n{lines or 'нет активных'}")
 async def _send_profile(tm, user):
     text = await build_profile_text(user.id, user.first_name, user.username)
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT auto_renew, notify_fav FROM users WHERE user_id=?", (user.id,)) as c: fl = await c.fetchone()
+    ar = fl[0] if fl else 0; nf = fl[1] if fl else 1
+    avg, n = await get_rating(user.id)
+    if n: text = f"⭐️ Рейтинг: {avg} ({n} отзывов)\n" + text
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="✅ Опубликовать", callback_data="publish"), InlineKeyboardButton(text="📚 Мои лоты", callback_data="my_ads")],
         [InlineKeyboardButton(text="⭐️ Избранное", callback_data="favorites_menu"), InlineKeyboardButton(text="🎁 Пригласить друга", callback_data="ref_menu")],
         [InlineKeyboardButton(text="🛡 Верификация (25⭐️)", callback_data="verify_start"), InlineKeyboardButton(text="🗑 Удалить данные", callback_data="forget_ask")],
+        [InlineKeyboardButton(text=f"🔁 Автопродление: {'вкл' if ar else 'выкл'}", callback_data="tg_autorenew"),
+         InlineKeyboardButton(text=f"🔔 Уведомления: {'вкл' if nf else 'выкл'}", callback_data="tg_notifyfav")],
+        [InlineKeyboardButton(text="🏆 Топ пригласивших", callback_data="ref_top")],
         [InlineKeyboardButton(text="🏡 В главное меню", callback_data="main_menu")]])
     await tm.answer(text, reply_markup=kb, parse_mode="HTML")
 @dp.callback_query(F.data == "profile")
@@ -864,22 +896,23 @@ async def cb_profile(cb): await _send_profile(cb.message, cb.from_user); await s
 async def _send_my_ads(tm, uid):
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        async with db.execute("SELECT * FROM listings WHERE user_id=? AND status IN ('ACTIVE','RESERVED') ORDER BY id DESC LIMIT 20", (uid,)) as c: ads = await c.fetchall()
+        async with db.execute("SELECT * FROM listings WHERE user_id=? AND status IN ('ACTIVE','RESERVED','SOLD') ORDER BY id DESC LIMIT 20", (uid,)) as c: ads = await c.fetchall()
         async with db.execute("SELECT post_balance FROM users WHERE user_id=?", (uid,)) as c: r = await c.fetchone()
         bal = r[0] if r else 0
     bt = f"\n📦 Баланс: {bal}" if bal > 0 else ""
     if not ads:
-        await tm.answer(f"Нет активных объявлений.{bt}", reply_markup=main_menu_kb()); return
-    lines = [f"{'🔒' if row_get(a,'status')=='RESERVED' else ''}{section_icon(get_section(a))} {row_get(a,'model','—')} — {row_get(a,'price','—')} руб." for a in ads]
+        await tm.answer(f"Нет объявлений.{bt}", reply_markup=main_menu_kb()); return
+    lines = [f"{'🔒' if row_get(a,'status')=='RESERVED' else ('❌' if row_get(a,'status')=='SOLD' else '')}{section_icon(get_section(a))} {row_get(a,'model','—')} — {row_get(a,'price','—')} руб." for a in ads]
     kb = []
     for ad in ads:
         mk = "🔒" if row_get(ad, "status") == "RESERVED" else ""
         kb.append([InlineKeyboardButton(text=f"{mk}{row_get(ad,'model','—')} ({row_get(ad,'price','—')} руб.)", callback_data=f"lot_{ad['id']}")])
-        if not bool(row_get(ad, "is_promoted", 0)) and row_get(ad, "status") == "ACTIVE":
-            kb.append([InlineKeyboardButton(text=f"🚀 Топ #{ad['id']} (25⭐️)", callback_data=f"promote_lot_{ad['id']}")])
+        if row_get(ad, "status") == "SOLD":
+            kb.append([InlineKeyboardButton(text=f"🔄 Перевыставить #{ad['id']} (25⭐/25₽/баланс)", callback_data=f"relist_{ad['id']}")])
+        elif not bool(row_get(ad, "is_promoted", 0)):
+            kb.append([InlineKeyboardButton(text=f"🚀 Топ #{ad['id']}", callback_data=f"promote_lot_{ad['id']}")])
     kb.append([InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")])
-    await tm.answer(f"📃 Мои объявления ({len(ads)})\n" + "\n".join(lines) + bt + "\n🔒 — резерв. Нажмите:",
-                    reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+    await tm.answer(f"📃 Мои объявления ({len(ads)})\n" + "\n".join(lines) + bt + "\nНажмите:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
 @dp.callback_query(F.data == "my_ads")
 async def cb_my_ads(cb): await _send_my_ads(cb.message, cb.from_user.id); await safe_answer(cb)
 @dp.callback_query(F.data == "search_menu")
@@ -934,6 +967,7 @@ async def _run_search(tm, st, v):
         else:
             sql, params, title = "SELECT * FROM listings WHERE status='ACTIVE' ORDER BY created_at DESC LIMIT 10", (), "🔥 Все актуальные"
         async with db.execute(sql, params) as c: ads = await c.fetchall()
+    for a in ads: await bump_stat(a["id"], "impressions")
     if not ads: await tm.answer(f"{title}\nНичего не найдено.", reply_markup=main_menu_kb()); return
     lines = [f"{section_icon(get_section(a))} {escape_html(row_get(a,'model','—'))} — {escape_html(row_get(a,'price','—'))} руб. — {escape_html(row_get(a,'city','—'))}" for a in ads]
     kb = [[InlineKeyboardButton(text=f"{row_get(a,'model','—')[:30]} ({row_get(a,'price','—')} руб.)", callback_data=f"lot_{a['id']}")] for a in ads]
@@ -990,7 +1024,7 @@ async def cb_unsave(cb):
 async def cb_publish(cb): await safe_edit_or_caption(cb.message, "Способ публикации", publish_type_kb()); await safe_answer(cb)
 @dp.callback_query(F.data == "pub_package")
 async def cb_pub_package(cb):
-    await safe_edit_or_caption(cb.message, "📦 Пакеты\n• 3 за 60⭐️ (−15%)\n• 5 за 90⭐️ (−28%)\n• 10 за 150⭐️ (−40%)", package_kb()); await safe_answer(cb)
+    await safe_edit_or_caption(cb.message, "📦 Пакеты\n• 3 за 60⭐️/60₽\n• 5 за 90⭐️/90₽\n• 10 за 150⭐️/150₽", package_kb()); await safe_answer(cb)
 @dp.callback_query(F.data.startswith("pkg_"))
 async def cb_pkg(cb):
     try: c = int(cb.data.split("_")[1])
@@ -998,6 +1032,17 @@ async def cb_pkg(cb):
     if c not in PACKAGES: await safe_answer(cb, "Некорректный пакет.", show_alert=True); return
     await bot.send_invoice(chat_id=cb.from_user.id, title=f"Пакет {c} объявлений", description=f"{c} публикаций на 7 дней",
         payload=f"pkg_{c}_{cb.from_user.id}", currency="XTR", prices=[LabeledPrice(label="XTR", amount=PACKAGES[c]["price"])], provider_token="")
+    await safe_answer(cb)
+@dp.callback_query(F.data.startswith("pkgrub_"))
+async def cb_pkgrub(cb, state):
+    try: c = int(cb.data.split("_")[1])
+    except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
+    if c not in PACKAGES_RUB: await safe_answer(cb, "Некорректный пакет.", show_alert=True); return
+    await state.update_data(paid_context="pkg", pkg_count=c, donatepay_pending=False)
+    await safe_edit_or_caption(cb.message, f"📦 Пакет {c} постов — {PACKAGES_RUB[c]}₽\nОплатите и нажмите «✅ Готово».",
+        InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💸 Оплата", url=DONATEPAY_PAGE_URL)],
+        [InlineKeyboardButton(text="✅ Готово", callback_data="donatepay_done")],
+        [InlineKeyboardButton(text="↩️ Назад", callback_data="pub_package")]]))
     await safe_answer(cb)
 @dp.callback_query(F.data == "pub_free")
 async def cb_pub_free(cb, state):
@@ -1026,7 +1071,6 @@ async def cb_pay_stars(cb, state):
     if d.get("paid_context") == "renew":
         lid = d.get("renew_lot_id")
         if not lid: await safe_answer(cb, "Не найдено.", show_alert=True); return
-        await state.update_data(moderation_sent=False)
         pl, ti = f"renew_{lid}_{cb.from_user.id}", "Продление на 7 дней"
     else: pl, ti = f"pub_{cb.from_user.id}", "Публикация на 7 дней"
     await bot.send_invoice(chat_id=cb.from_user.id, title=ti, description="JustTrade — размещение", payload=pl,
@@ -1042,12 +1086,12 @@ async def cb_pay_donatepay(cb, state):
 async def cb_dp_done(cb, state):
     d = await state.get_data()
     if d.get("donatepay_pending"): await safe_answer(cb, "Уже отправлено.", show_alert=True); return
-    ctx = d.get("paid_context", "new"); lid = d.get("renew_lot_id") or 0
-    if ctx == "renew" and not lid: await safe_answer(cb, "Не найдено.", show_alert=True); return
+    ctx = d.get("paid_context", "new"); lid = d.get("renew_lot_id") or d.get("relist_lot_id") or d.get("pkg_count") or 0
+    if ctx in ("renew", "relist") and not lid: await safe_answer(cb, "Не найдено.", show_alert=True); return
     uid = cb.from_user.id; un = f"@{cb.from_user.username}" if cb.from_user.username else "нет"
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"dp_confirm_{uid}_{ctx}_{lid}")],
         [InlineKeyboardButton(text="❌ Отклонить", callback_data=f"dp_reject_{uid}")]])
-    try: await bot.send_message(ADMIN_ID, f"💰 DonatePay ({'продление' if ctx=='renew' else 'публикация'})\n{escape_html(cb.from_user.first_name)} ({un})\nID: <code>{uid}</code>\nЛот: <code>{lid or 'новый'}</code>\nПроверьте {STARS_PRICE}₽.", reply_markup=kb, parse_mode="HTML")
+    try: await bot.send_message(ADMIN_ID, f"💰 DonatePay ({ctx})\n{escape_html(cb.from_user.first_name)} ({un})\nID: <code>{uid}</code>\nЛот/пакет: <code>{lid or 'новый'}</code>", reply_markup=kb, parse_mode="HTML")
     except Exception: await safe_answer(cb, "Ошибка.", show_alert=True); return
     await state.update_data(donatepay_pending=True); await safe_edit_or_caption(cb.message, "✅ Заявка админу."); await safe_answer(cb)
 @dp.callback_query(F.data.startswith("promote_lot_"))
@@ -1058,9 +1102,29 @@ async def cb_promote(cb, state):
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM listings WHERE id=? AND user_id=? AND status='ACTIVE'", (lid, cb.from_user.id)) as c: ad = await c.fetchone()
+        async with db.execute("SELECT post_balance FROM users WHERE user_id=?", (cb.from_user.id,)) as c: r = await c.fetchone()
+        bal = r[0] if r else 0
     if not ad: await safe_answer(cb, "Не найдено.", show_alert=True); return
     await state.update_data(promote_lot_id=lid, paid_context="promote", donatepay_pending=False)
-    await safe_edit_or_caption(cb.message, PROMOTE_TEXT, promote_pay_kb()); await safe_answer(cb)
+    await safe_edit_or_caption(cb.message, PROMOTE_TEXT, promote_pay_kb(bal)); await safe_answer(cb)
+@dp.callback_query(F.data == "promote_pay_balance")
+async def cb_promote_balance(cb, state):
+    lid = (await state.get_data()).get("promote_lot_id")
+    if not lid: await safe_answer(cb, "Не найдено.", show_alert=True); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM listings WHERE id=? AND user_id=? AND status='ACTIVE'", (lid, cb.from_user.id)) as c: ad = await c.fetchone()
+        async with db.execute("SELECT post_balance FROM users WHERE user_id=?", (cb.from_user.id,)) as c: r = await c.fetchone()
+        bal = r[0] if r else 0
+    if not ad: await safe_answer(cb, "Не найдено.", show_alert=True); return
+    if bal <= 0: await safe_answer(cb, "Нет постов в балансе.", show_alert=True); return
+    until = (utc_now()+timedelta(days=7)).isoformat(); cap = await rebuild_caption(ad, promoted=True)
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET post_balance=post_balance-1 WHERE user_id=?", (cb.from_user.id,))
+        await db.execute("UPDATE listings SET is_promoted=1, promoted_until=?, full_caption=? WHERE id=?", (until, cap, lid)); await db.commit()
+    await pin_first_posts(ad)
+    await safe_edit_or_caption(cb.message, f"🚀 Закреп включён из баланса (1 пост). Остаток: {bal-1}.", main_menu_kb())
+    await safe_answer(cb, "Закреп включён")
 @dp.callback_query(F.data == "promote_pay_stars")
 async def cb_promote_stars(cb, state):
     lid = (await state.get_data()).get("promote_lot_id")
@@ -1087,7 +1151,7 @@ async def cb_promote_dp_done(cb, state):
     uid = cb.from_user.id; un = f"@{cb.from_user.username}" if cb.from_user.username else "нет"
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"dp_promote_confirm_{uid}_{lid}")],
         [InlineKeyboardButton(text="❌ Отклонить", callback_data=f"dp_reject_{uid}")]])
-    try: await bot.send_message(ADMIN_ID, f"💰 DonatePay (ТОП)\n{escape_html(cb.from_user.first_name)} ({un})\nID: <code>{uid}</code>\n#{lid}\n25₽.", reply_markup=kb, parse_mode="HTML")
+    try: await bot.send_message(ADMIN_ID, f"💰 DonatePay (ТОП)\n{escape_html(cb.from_user.first_name)} ({un})\nID: <code>{uid}</code>\n#{lid}", reply_markup=kb, parse_mode="HTML")
     except Exception: await safe_answer(cb, "Ошибка.", show_alert=True); return
     await state.update_data(donatepay_pending=True); await safe_edit_or_caption(cb.message, "✅ Заявка админу."); await safe_answer(cb)
 @dp.callback_query(F.data == "verify_start")
@@ -1112,7 +1176,7 @@ async def cb_verify_dp_done(cb, state):
     uid = cb.from_user.id
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"dp_verify_confirm_{uid}")],
         [InlineKeyboardButton(text="❌ Отклонить", callback_data=f"dp_reject_{uid}")]])
-    try: await bot.send_message(ADMIN_ID, f"🛡 Верификация (DonatePay)\n{escape_html(cb.from_user.first_name)}\nID: <code>{uid}</code>\n25₽.", reply_markup=kb, parse_mode="HTML")
+    try: await bot.send_message(ADMIN_ID, f"🛡 Верификация (DonatePay)\n{escape_html(cb.from_user.first_name)}\nID: <code>{uid}</code>", reply_markup=kb, parse_mode="HTML")
     except Exception: await safe_answer(cb, "Ошибка.", show_alert=True); return
     await state.update_data(donatepay_pending=True); await safe_edit_or_caption(cb.message, "✅ Заявка админу."); await safe_answer(cb)
 async def mark_verified(uid):
@@ -1143,6 +1207,20 @@ async def cb_dp_confirm(cb):
     if len(p) < 5: await safe_answer(cb, "Некорректно.", show_alert=True); return
     try: uid, ctx, lid = int(p[2]), p[3], int(p[4])
     except ValueError: await safe_answer(cb, "Некорректно.", show_alert=True); return
+    if ctx == "pkg" and lid:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("INSERT OR IGNORE INTO users (user_id, first_seen) VALUES (?,?)", (uid, utc_now().isoformat()))
+            await db.execute("UPDATE users SET post_balance=post_balance+? WHERE user_id=?", (lid, uid)); await db.commit()
+        await audit(f"💰 DonatePay пакет {lid} → <code>{uid}</code>")
+        try: await bot.send_message(uid, f"✅ Пакет {lid} постов зачислен.")
+        except Exception: pass
+        await safe_append_and_edit(cb.message, "\n\n✅ Подтверждено"); await safe_answer(cb, "ОК"); return
+    if ctx == "relist" and lid:
+        ok = await relist_activate(lid, uid)
+        await audit(f"💰 DonatePay перевыставка #{lid} → <code>{uid}</code>")
+        try: await bot.send_message(uid, "✅ Объявление перевыставлено на 7 дней." if ok else "❌ Лот не найден.")
+        except Exception: pass
+        await safe_append_and_edit(cb.message, "\n\n✅ Подтверждено"); await safe_answer(cb, "ОК"); return
     if ctx == "renew" and lid:
         async with aiosqlite.connect(DB_PATH) as db:
             db.row_factory = aiosqlite.Row
@@ -1190,7 +1268,7 @@ async def cb_dp_reject(cb):
 async def pre_checkout(q):
     pl = q.invoice_payload or ""; uid = q.from_user.id
     ok = q.currency == "XTR" and (pl in (f"pub_{uid}", f"verify_{uid}") or re.fullmatch(rf"renew_\d+_{uid}", pl)
-        or re.fullmatch(rf"promote_\d+_{uid}", pl) or re.fullmatch(rf"pkg_\d+_{uid}", pl))
+        or re.fullmatch(rf"promote_\d+_{uid}", pl) or re.fullmatch(rf"pkg_\d+_{uid}", pl) or re.fullmatch(rf"relist_\d+_{uid}", pl))
     if not ok:
         await flag_suspicious("pre_checkout"); await audit(f"🚫 pre_checkout: <code>{uid}</code>")
     await q.answer(ok=bool(ok), error_message="Платёж отклонён. /menu")
@@ -1359,7 +1437,8 @@ async def process_photo(m, state):
         ph = list((await state.get_data()).get("photos") or [])
         if len(ph) >= MAX_PHOTOS: await m.answer(f"Максимум {MAX_PHOTOS}."); return
         ph.append(m.photo[-1].file_id); await state.update_data(photos=ph)
-    await m.answer(f"Загружено {len(ph)} из {MAX_PHOTOS}")
+    try: await m.answer(f"Загружено {len(ph)} из {MAX_PHOTOS}")
+    except Exception as e: log("photo ack:", e)
 @dp.message(AdForm.uploading_photos, F.video | F.video_note | F.animation)
 async def reject_video(m): await m.answer("Видео не поддерживается. Фото.")
 @dp.message(AdForm.uploading_photos, F.document)
@@ -1406,10 +1485,19 @@ async def send_moderation(cb, state):
                 await db.execute("UPDATE users SET post_balance=post_balance-1 WHERE user_id=?", (cb.from_user.id,)); await db.commit()
                 pkg, is_trial = True, False
     s = get_section(d)
+    lvl, mid_, ratio = await dup_check(d, cb.from_user.id)
+    if lvl == "auto":
+        if pkg:
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute("UPDATE users SET post_balance=post_balance+1 WHERE user_id=?", (cb.from_user.id,)); await db.commit()
+        await safe_answer(cb, f"⚠️ Дубль объявления #{mid_}. Публикация отклонена.", show_alert=True); return
     try: lid = await save_listing(cb.from_user.id, d, status="PENDING_MODERATION", is_trial=is_trial)
     except Exception as e:
         log("save_listing:", e); await safe_answer(cb, "Ошибка сохранения.", show_alert=True); return
     await state.update_data(moderation_sent=True)
+    if pkg:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE listings SET used_balance=1 WHERE id=?", (lid,)); await db.commit()
     pt = " (из пакета, 7 дней)" if pkg else ""
     await safe_edit_or_caption(cb.message, f"На модерацию!{pt}\nРаздел: {s}\nКаналы: {', '.join(SECTION_CHANNELS.get(s, []))}")
     at = (f"🔔 Объявление #{lid}\n{cb.from_user.first_name} (@{cb.from_user.username or 'нет'})\nID: {cb.from_user.id}\n"
@@ -1417,8 +1505,11 @@ async def send_moderation(cb, state):
           f"\nТип: {ad_type_label(d.get('ad_type'))}\nНазвание: {d.get('model')}\n")
     if d.get("memory") and d["memory"] != "—": at += f"{size_label(s)}: {d['memory']}\n"
     at += f"Цена: {d.get('price')} | Город: {d.get('city')}\nДоставка: {d.get('delivery')}\nОписание: {d.get('description')}"
+    if lvl == "warn": at += f"\n⚠️ Похоже на #{mid_} ({int(ratio*100)}%)"
     akb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Одобрено", callback_data=f"approve_{lid}")],
-        [InlineKeyboardButton(text="❌ Не одобрено", callback_data=f"reject_{lid}")]])
+        [InlineKeyboardButton(text="❌ Не одобрено", callback_data=f"reject_{lid}")],
+        [InlineKeyboardButton(text="✏️ Редактировать", callback_data=f"modedit_{lid}")]])
+    if lvl == "warn": akb.inline_keyboard.append([InlineKeyboardButton(text=f"🔍 Оригинал #{mid_}", callback_data=f"lot_{mid_}")])
     ph = d.get("photos") or []; ok = False
     try:
         if len(ph) == 1: await bot.send_photo(ADMIN_ID, photo=ph[0], caption=at[:1024], reply_markup=akb); ok = True
@@ -1503,9 +1594,14 @@ async def reject_ad(cb):
     except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        async with db.execute("SELECT user_id, charge_id FROM listings WHERE id=?", (lid,)) as c: row = await c.fetchone()
+        async with db.execute("SELECT user_id, charge_id, used_balance FROM listings WHERE id=?", (lid,)) as c: row = await c.fetchone()
         if not row: await safe_answer(cb, "Не найдено", show_alert=True); return
         await db.execute("UPDATE listings SET status='REJECTED' WHERE id=?", (lid,)); await db.commit()
+        if row_get(row, "used_balance", 0):
+            await db.execute("UPDATE users SET post_balance=post_balance+1 WHERE user_id=?", (row["user_id"],))
+            await db.execute("UPDATE listings SET used_balance=0 WHERE id=?", (lid,)); await db.commit()
+            try: await bot.send_message(row["user_id"], "↩️ Публикация отклонена: 1 пост возвращён на баланс.")
+            except Exception: pass
     cid = row_get(row, "charge_id")
     if cid:
         try: await bot.refund_star_payment(user_id=row["user_id"], telegram_payment_charge_id=cid); await audit(f"↩️ Возврат #{lid}")
@@ -1521,18 +1617,26 @@ async def cb_lot(cb):
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM listings WHERE id=?", (lid,)) as c: ad = await c.fetchone()
     if not ad: await safe_answer(cb, "Не найдено", show_alert=True); return
+    await bump_stat(lid, "views")
     own = ad["user_id"] == cb.from_user.id; ch, mid = row_get(ad, "channel"), row_get(ad, "message_id"); st = row_get(ad, "status", "—")
     stx = {"ACTIVE": "✅ актуально", "RESERVED": "🔒 резерв", "SOLD": "❌ продано", "PENDING_MODERATION": "🕓 модерация"}.get(st, st)
+    avg, n = await get_rating(ad["user_id"])
     text = f"{row_get(ad,'model','—')}\n{row_get(ad,'price','—')} руб.\n{row_get(ad,'city','—')}\nРаздел: {get_section(ad)}\nТип: {ad_type_label(row_get(ad,'ad_type'))}\nСтатус: {stx}"
+    if n: text += f"\n⭐️ Продавец: {avg} ({n})"
     kb = []
     if ch and mid: kb.append([InlineKeyboardButton(text="🔗 В канале", url=f"https://t.me/{str(ch).lstrip('@')}/{mid}")])
     if not own: kb.append([InlineKeyboardButton(text="⭐️ В избранное", callback_data=f"save_{lid}")])
-    if own and st == "ACTIVE":
+    if own and st in ("ACTIVE", "RESERVED"):
+        kb.append([InlineKeyboardButton(text="✏️ Редактировать", callback_data=f"editlot_{lid}")])
         kb.append([InlineKeyboardButton(text="🗑️ Снять с продажи", callback_data=f"remove_{lid}")])
-        kb.append([InlineKeyboardButton(text=f"🔒 Резерв ({RESERVE_HOURS}ч)", callback_data=f"reserve_{lid}")])
-    elif own and st == "RESERVED":
-        kb.append([InlineKeyboardButton(text="✅ Снять резерв", callback_data=f"unreserve_{lid}")])
-        kb.append([InlineKeyboardButton(text="🗑️ Снять с продажи", callback_data=f"remove_{lid}")])
+        if st == "ACTIVE": kb.append([InlineKeyboardButton(text=f"🔒 Резерв ({RESERVE_HOURS}ч)", callback_data=f"reserve_{lid}")])
+        else: kb.append([InlineKeyboardButton(text="✅ Снять резерв", callback_data=f"unreserve_{lid}")])
+    if own:
+        kb.append([InlineKeyboardButton(text="📊 Статистика", callback_data=f"lotstats_{lid}")])
+    if own and st == "SOLD":
+        kb.append([InlineKeyboardButton(text="🔄 Перевыставить (25⭐/25₽/баланс)", callback_data=f"relist_{lid}")])
+    if not own and st in ("ACTIVE", "RESERVED"):
+        kb.append([InlineKeyboardButton(text="🤝 Хочу купить", callback_data=f"dealreq_{lid}")])
     kb.append([InlineKeyboardButton(text="🔍 Поиск", callback_data="search_menu")])
     kb.append([InlineKeyboardButton(text="↩️ Назад", callback_data="my_ads")])
     await cb.message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb)); await safe_answer(cb)
@@ -1549,6 +1653,7 @@ async def cb_remove(cb):
     cap = await rebuild_caption(ad, status="ПРОДАНО", promoted=False)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE listings SET full_caption=? WHERE id=?", (cap, lid)); await db.commit()
+    await notify_favorites(lid, "sold", f"❌ Лот «{row_get(ad,'model','')}» снят с продажи.")
     await safe_edit_or_caption(cb.message, "Снято с продажи.", main_menu_kb()); await safe_answer(cb)
 @dp.callback_query(F.data.startswith("reserve_"))
 async def cb_reserve(cb):
@@ -1561,7 +1666,7 @@ async def cb_reserve(cb):
         until = (utc_now()+timedelta(hours=RESERVE_HOURS)).isoformat()
         await db.execute("UPDATE listings SET status='RESERVED', reserved_until=? WHERE id=?", (until, lid)); await db.commit()
     await rebuild_caption(ad, status="ЗАРЕЗЕРВИРОВАНО")
-    await safe_edit_or_caption(cb.message, f"🔒 Резерв на {RESERVE_HOURS}ч.\nДо {datetime.fromisoformat(until).strftime('%d.%m %H:%M')} UTC.\n⚠️ Срок размещения идёт дальше.", main_menu_kb())
+    await safe_edit_or_caption(cb.message, f"🔒 Резерв на {RESERVE_HOURS}ч.\n⚠️ Срок размещения идёт дальше.", main_menu_kb())
     await safe_answer(cb, "Зарезервировано")
 @dp.callback_query(F.data.startswith("unreserve_"))
 async def cb_unreserve(cb):
@@ -1575,10 +1680,10 @@ async def cb_unreserve(cb):
         if exp and exp <= utc_now().isoformat():
             await db.execute("UPDATE listings SET status='SOLD', is_promoted=0, promoted_until=NULL, reserved_until=NULL WHERE id=?", (lid,)); await db.commit()
             await rebuild_caption(ad, status="ПРОДАНО", promoted=False)
-            await safe_edit_or_caption(cb.message, "⏰ Срок размещения истёк. Объявление снято.\nПродлить: «📚 Мои лоты».", main_menu_kb())
-            await safe_answer(cb); return
+            await safe_edit_or_caption(cb.message, "⏰ Срок истёк. Объявление снято.", main_menu_kb()); await safe_answer(cb); return
         await db.execute("UPDATE listings SET status='ACTIVE', reserved_until=NULL WHERE id=?", (lid,)); await db.commit()
     await rebuild_caption(ad, status="АКТУАЛЬНО")
+    await notify_favorites(lid, "unreserve", f"🔒→✅ Резерв снят: «{row_get(ad,'model','')}» снова доступен.")
     await safe_edit_or_caption(cb.message, "✅ Резерв снят.", main_menu_kb()); await safe_answer(cb, "Снят")
 @dp.callback_query(F.data.startswith("confirm_sold_"))
 async def cb_confirm_sold(cb):
@@ -1658,13 +1763,13 @@ async def cb_help(cb):
 def _hbk(): return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="↩️ Назад", callback_data="help")]])
 @dp.callback_query(F.data == "help_rules")
 async def cb_help_rules(cb):
-    await safe_edit_or_caption(cb.message, "📄 Правила\n🚫: запрещённые товары, пиратство, животные, интим, пирамиды, фото из интернета, дубли, спам.\n✅: реальные фото 1–10, название, описание, размер/память, цена, город, доставка, раздел.", _hbk()); await safe_answer(cb)
+    await safe_edit_or_caption(cb.message, "📄 Правила\n: запрещённые товары, пиратство, животные, интим, пирамиды, фото из интернета, дубли, спам.\n✅: реальные фото 1–10, название, описание, размер/память, цена, город, доставка, раздел.", _hbk()); await safe_answer(cb)
 @dp.callback_query(F.data == "help_howto")
 async def cb_help_howto(cb):
     await safe_edit_or_caption(cb.message, "❔ Как выставить\n1. Опубликовать → тариф\n2. Тип\n3. Раздел→категория\n4. Название, размер, описание, цена, город, доставка\n5. Фото 1–10\n6. На модерацию\n/cancel — отмена", _hbk()); await safe_answer(cb)
 @dp.callback_query(F.data == "help_reject")
 async def cb_help_reject(cb):
-    await safe_edit_or_caption(cb.message, f"⚠️ Отказ\nПричины: фото не те, описание неполное, запрещёнка.\nСпоры: {SUPPORT_CONTACT}", _hbk()); await safe_answer(cb)
+    await safe_edit_or_caption(cb.message, f"⚠️ Отказ\nПричины: фото не те, описание неполное, запрещёнка, дубль.\nСпоры: {SUPPORT_CONTACT}", _hbk()); await safe_answer(cb)
 @dp.callback_query(F.data == "help_privacy")
 async def cb_help_privacy(cb):
     await safe_edit_or_caption(cb.message, "🔐 Данные\nХраним: ID, имя, тексты, размеры, цену, город, id платежей.\nКарты не храним.\nУдалить: Профиль → «🗑»", _hbk()); await safe_answer(cb)
@@ -1682,11 +1787,8 @@ async def cmd_stats(m):
         ban = await cnt("SELECT COUNT(*) FROM users WHERE banned=1"); sub = await cnt("SELECT COUNT(*) FROM subscriptions")
         pay = await cnt("SELECT COUNT(*) FROM payments"); await ensure_favorites_table()
         fav = await cnt("SELECT COUNT(*) FROM favorites")
-        el = await cnt("SELECT COUNT(*) FROM listings WHERE status='ACTIVE' AND (section='Электроника' OR section IS NULL)")
-        cl = await cnt("SELECT COUNT(*) FROM listings WHERE status='ACTIVE' AND section='Одежда'")
-        ar = await cnt("SELECT COUNT(*) FROM listings WHERE status='ACTIVE' AND section='Искусство'")
         nw = await cnt("SELECT COUNT(*) FROM news_drafts WHERE status='PUBLISHED'")
-    await m.answer(f"📊 Статистика\n👥 {usr} (🚫{blk}, ⛔{ban})\n📦 {tot}\n🟢 {act}\n🔒 {res}\n🕓 {pend}\n🔴 {sold}\n🔥 {promo}\n🔔 {sub}\n⭐️ {fav}\n💳 {pay}\n📰 {nw}\n📱 {el} | 👕 {cl} | 🎨 {ar}")
+    await m.answer(f"📊 Статистика\n👥 {usr} (🚫{blk}, ⛔{ban})\n📦 {tot}\n🟢 {act}\n🔒 {res}\n🕓 {pend}\n🔴 {sold}\n🔥 {promo}\n🔔 {sub}\n⭐️ {fav}\n💳 {pay}\n📰 {nw}")
 @dp.message(Command("dbcheck"))
 async def cmd_dbcheck(m):
     if m.from_user.id != ADMIN_ID: return
@@ -1694,7 +1796,7 @@ async def cmd_dbcheck(m):
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name") as c: tabs = [r[0] for r in await c.fetchall()]
         out = []
-        for t in ("favorites","listings","users","subscriptions","payments"):
+        for t in ("favorites","listings","users","subscriptions","payments","deals","reviews","listing_stats"):
             n = 0
             if t in tabs:
                 async with db.execute(f"SELECT COUNT(*) FROM {t}") as c: n = (await c.fetchone())[0]
@@ -1819,20 +1921,8 @@ async def cmd_broadcast(m):
     try: await st.edit_text(f"📢 Готово\n✅{sent}\n❌{fail}\n🚫{blk}\n⏳{fl}")
     except Exception: await m.answer(f"✅{sent} ❌{fail}")
 async def daily_report():
-    now = datetime.now(timezone.utc); y = (now-timedelta(days=1)).replace(tzinfo=None).isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
-        async def cnt(s, pr=()):
-            async with db.execute(s, pr) as c: return (await c.fetchone())[0]
-        nu = await cnt("SELECT COUNT(*) FROM users WHERE first_seen>=?", (y,))
-        na = await cnt("SELECT COUNT(*) FROM listings WHERE created_at>=?", (y,))
-        ap = await cnt("SELECT COUNT(*) FROM listings WHERE created_at>=? AND status='ACTIVE'", (y,))
-        rj = await cnt("SELECT COUNT(*) FROM listings WHERE created_at>=? AND status='REJECTED'", (y,))
-        pc = await cnt("SELECT COUNT(*) FROM payments WHERE created_at>=?", (y,))
-        ss = await cnt("SELECT COALESCE(SUM(amount),0) FROM payments WHERE created_at>=?", (y,))
-        np_ = await cnt("SELECT COUNT(*) FROM news_drafts WHERE created_at>=? AND status='PUBLISHED'", (y,))
-        pr = await cnt("SELECT COUNT(*) FROM listings WHERE is_promoted=1 AND status='ACTIVE'")
-        ta = await cnt("SELECT COUNT(*) FROM listings")
-    try: await bot.send_message(ADMIN_ID, f"📊 {now:%d.%m.%Y}\n👥 {nu}\n📦 {na} (✅{ap} ❌{rj})\n💳 {pc} → {ss}⭐️\n📰 {np_}\n🔥 {pr}\n📂 {ta}")
+    nu, na, ap, pc, ss, dl, rv = await stats_range(_day_start())
+    try: await bot.send_message(ADMIN_ID, f"📊 За сегодня\n👥 {nu}\n📦 {na} (✅{ap})\n💳 {pc} → {ss}⭐️\n🤝 {dl}\n⭐️ {rv}")
     except Exception as e: log("daily_report:", e)
 @dp.message(Command("report"))
 async def cmd_report(m):
@@ -1882,7 +1972,7 @@ async def cmd_restore_now(m):
             async with db.execute("SELECT COUNT(*) FROM listings") as c: inc = (await c.fetchone())[0]
         if inc < before:
             os.remove(tmp); await st.edit_text(f"🛑 В базе {before}, в бэкапе {inc}. Отменено."); return
-        safety = await make_snapshot()
+        await make_snapshot()
         for sfx in ("-wal","-shm"):
             try: os.remove(DB_PATH+sfx)
             except Exception: pass
@@ -1928,7 +2018,7 @@ async def _has_table(db, t, sch="main"):
     async with db.execute(f"SELECT 1 FROM {sch}.sqlite_master WHERE type='table' AND name=?", (t,)) as c: return await c.fetchone() is not None
 SAFE_COL = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 async def inspect_backup(path):
-    if open(path, "rb").read(16) != b"SQLite format 3\x00": raise ValueError("не SQLite")
+    if open(path,"rb").read(16) != b"SQLite format 3\x00": raise ValueError("не SQLite")
     async with aiosqlite.connect(path) as db:
         async with db.execute("PRAGMA integrity_check") as c:
             if (await c.fetchone())[0] != "ok": raise ValueError("повреждена")
@@ -2027,8 +2117,7 @@ async def restore_wait(m): await m.answer("Файлы — ДОКУМЕНТОМ."
 async def restore_done(cb, state):
     files = (await state.get_data()).get("restore_files") or []
     if not files: await safe_answer(cb, "Сначала файл", show_alert=True); return
-    await safe_edit_or_caption(cb.message, f"📦 {len(files)} файл(ов), {sum(f['count'] for f in files)} объявл.\n" + "\n".join(f"{i}. {f['name']} — {f['count']}" for i, f in enumerate(files, 1)), restore_action_kb())
-    await safe_answer(cb)
+    await safe_edit_or_caption(cb.message, f"📦 {len(files)} файл(ов), {sum(f['count'] for f in files)} объявл.\nЧто сделать?", restore_action_kb()); await safe_answer(cb)
 @dp.callback_query(F.data == "restore_merge", AdForm.waiting_for_restore_db)
 async def restore_merge(cb, state):
     if not is_sudo(cb.from_user.id): await safe_answer(cb, "/sudo истёк.", show_alert=True); return
@@ -2061,7 +2150,7 @@ async def restore_replace(cb, state):
             async with db.execute("SELECT COUNT(*) FROM listings") as c: cur_n = (await c.fetchone())[0]
         if cur_n > best["count"]:
             await safe_edit_or_caption(cb.message, f"🛑 В базе {cur_n}, в файле {best['count']}. Отменено.", main_menu_kb()); await safe_answer(cb); return
-        safety = await make_snapshot()
+        await make_snapshot()
         for sfx in ("-wal","-shm"):
             try: os.remove(DB_PATH+sfx)
             except Exception: pass
@@ -2154,7 +2243,7 @@ async def on_successful_payments(m, state):
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT 1 FROM payments WHERE charge_id=?", (cid,)) as c:
             if await c.fetchone(): log("dup charge"); return
-    owns = pl in (f"pub_{uid}", f"verify_{uid}") or re.fullmatch(rf"renew_\d+_{uid}", pl) or re.fullmatch(rf"promote_\d+_{uid}", pl) or re.fullmatch(rf"pkg_\d+_{uid}", pl)
+    owns = pl in (f"pub_{uid}", f"verify_{uid}") or re.fullmatch(rf"renew_\d+_{uid}", pl) or re.fullmatch(rf"promote_\d+_{uid}", pl) or re.fullmatch(rf"pkg_\d+_{uid}", pl) or re.fullmatch(rf"relist_\d+_{uid}", pl)
     if not owns:
         await flag_suspicious("payload"); await audit(f"🚨 Чужой payload <code>{uid}</code>"); return
     ver, fail = False, False
@@ -2162,7 +2251,7 @@ async def on_successful_payments(m, state):
         txs = await bot.get_star_transactions(limit=100); ver = any(t.id == cid for t in txs.transactions)
     except Exception as e: fail = True; log("star tx:", e)
     if not ver and not fail:
-        await flag_suspicious("платёж"); await bot.send_message(ADMIN_ID, f"🚨 Поддельный платёж <code>{uid}</code>\n<code>{escape_html(cid)}</code>"); return
+        await flag_suspicious("платёж"); await bot.send_message(ADMIN_ID, f"🚨 Поддельный платёж <code>{uid}</code>"); return
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("INSERT OR IGNORE INTO payments (charge_id, user_id, payload, amount, created_at) VALUES (?,?,?,?,?)", (cid, uid, pl, pay.total_amount, utc_now().isoformat())); await db.commit()
     await audit(f"💳 <code>{uid}</code> {pay.total_amount}⭐️ <code>{escape_html(pl)}</code>")
@@ -2173,11 +2262,12 @@ async def on_successful_payments(m, state):
                 await db.execute("INSERT OR IGNORE INTO users (user_id, first_seen) VALUES (?,?)", (up, utc_now().isoformat()))
                 await db.execute("UPDATE users SET post_balance=post_balance+? WHERE user_id=?", (cnt, up)); await db.commit()
                 async with db.execute("SELECT post_balance FROM users WHERE user_id=?", (up,)) as c: tot = (await c.fetchone())[0]
-            await audit(f"📦 {cnt} → <code>{up}</code> ({tot})")
             await m.answer(f"✅ Пакет {cnt} активирован.\nБаланс: {tot}.")
-        except Exception as e:
-            log("pkg:", e); await m.answer(f"❌ {SUPPORT_CONTACT}")
+        except Exception as e: log("pkg:", e); await m.answer(f"❌ {SUPPORT_CONTACT}")
         return
+    if pl.startswith("relist_"):
+        lid = _safe_lot_id(pl); ok = await relist_activate(lid, uid, cid)
+        await m.answer("✅ Объявление перевыставлено на 7 дней." if ok else f"❌ Лот не найден. {SUPPORT_CONTACT}"); return
     if pl.startswith("promote_"):
         lid = _safe_lot_id(pl)
         async with aiosqlite.connect(DB_PATH) as db:
@@ -2306,14 +2396,6 @@ async def _stock_image(topic):
                 img = await _news_download_image(u, referer="https://commons.wikimedia.org/")
                 if img: return img
         except Exception: pass
-        try:
-            api = f"https://api.openverse.org/v1/images/?q={quote(kw)}&page_size=1"
-            data, _, _ = await _news_http(api, max_bytes=200_000); js = json.loads(data.decode("utf-8", "ignore"))
-            rs = js.get("results") or []
-            if rs:
-                img = await _news_download_image(rs[0].get("url") or "", referer="https://openverse.org/")
-                if img: return img
-        except Exception: pass
     return None
 async def _news_fallback_photo(topic):
     async with aiosqlite.connect(DB_PATH) as db:
@@ -2388,16 +2470,15 @@ async def news_run():
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT COUNT(*) FROM news_drafts WHERE status='PENDING'") as c: pend = (await c.fetchone())[0]
     if pend >= NEWS_MAX_PENDING: return f"⏸ Черновиков: {pend}."
-    rep, noph = [], []
+    rep = []
     for topic, cfg in NEWS_TOPICS.items():
         try: items = await news_collect(topic)
-        except Exception as e: log(f"collect {topic}:", e); rep.append(f"{cfg['icon']} {cfg['name']}: ошибка"); continue
-        if not items: noph.append(cfg["name"]); rep.append(f"{cfg['icon']} {cfg['name']}: свежих нет"); continue
+        except Exception as e: log(f"collect {topic}:", e); rep.append(f"{cfg['icon']} ошибка"); continue
+        if not items: rep.append(f"{cfg['icon']} свежих нет"); continue
         for it in items:
             try:
-                d = await news_send_draft(topic, it); rep.append(f"{cfg['icon']} {cfg['name']}: #{d}")
-            except Exception as e: log("send_draft:", e); rep.append(f"{cfg['icon']} {cfg['name']}: ошибка")
-    if noph: rep.append("\n💡 /newsphoto")
+                d = await news_send_draft(topic, it); rep.append(f"{cfg['icon']} #{d}")
+            except Exception as e: log("send_draft:", e); rep.append(f"{cfg['icon']} ошибка")
     return "\n".join(rep)
 async def news_loop():
     await asyncio.sleep(30)
@@ -2416,14 +2497,10 @@ async def cb_news_ok(cb):
     try: did = int(cb.data.split("_")[2])
     except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
     row = await _news_get(did)
-    if not row: await safe_answer(cb, "Не найден.", show_alert=True); return
-    if row_get(row, "status") != "PENDING": await safe_answer(cb, f"Уже: {row_get(row,'status')}", show_alert=True); return
+    if not row or row_get(row, "status") != "PENDING": await safe_answer(cb, "Недоступен.", show_alert=True); return
     try: sent = await bot.send_photo(NEWS_CHANNEL, photo=row["image_file_id"], caption=news_caption(row, False), parse_mode="HTML")
     except Exception as e:
-        await safe_answer(cb, "Не опубликовано.", show_alert=True)
-        try: await bot.send_message(ADMIN_ID, f"❌ #{did}: <code>{escape_html(scrub(e))}</code>")
-        except Exception: pass
-        return
+        await safe_answer(cb, "Не опубликовано.", show_alert=True); return
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE news_drafts SET status='PUBLISHED', channel_message_id=? WHERE id=?", (sent.message_id, did)); await db.commit()
     link = f"https://t.me/{NEWS_CHANNEL.lstrip('@')}/{sent.message_id}"; await audit(f"📰 #{did} → {link}")
@@ -2457,7 +2534,7 @@ async def cb_news_edit(cb, state):
     row = await _news_get(did)
     if not row or row_get(row, "status") != "PENDING": await safe_answer(cb, "Недоступен.", show_alert=True); return
     await state.set_state(NewsEdit.waiting_text); await state.update_data(news_draft_id=did)
-    await cb.message.answer("✏️ 1 строка — заголовок, остальное — описание (до 300).\n/cancel — отмена"); await safe_answer(cb)
+    await cb.message.answer("✏️ 1 строка — заголовок, остальное — описание.\n/cancel — отмена"); await safe_answer(cb)
 @dp.message(NewsEdit.waiting_text, F.text, F.from_user.id == ADMIN_ID)
 async def news_edit_text(m, state):
     did = (await state.get_data()).get("news_draft_id"); raw = (m.text or "").strip()
@@ -2501,8 +2578,7 @@ async def news_photo_receive(m, state):
     if t not in NEWS_TOPICS: await state.clear(); return
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("INSERT INTO news_photos (topic, file_id, created_at) VALUES (?,?,?)", (t, m.photo[-1].file_id, utc_now().isoformat())); await db.commit()
-        async with db.execute("SELECT COUNT(*) FROM news_photos WHERE topic=?", (t,)) as c: n = (await c.fetchone())[0]
-    await m.answer(f"✅ {NEWS_TOPICS[t]['name']}: {n}")
+    await m.answer("✅ Сохранено.")
 @dp.callback_query(F.data.startswith("nphdel_"))
 async def cb_nphdel(cb):
     if cb.from_user.id != ADMIN_ID: await safe_answer(cb, "Нет доступа", show_alert=True); return
@@ -2520,29 +2596,11 @@ async def cmd_news(m):
 @dp.message(Command("news_on"))
 async def cmd_news_on(m):
     if m.from_user.id != ADMIN_ID: return
-    await news_set_enabled(True); await m.answer(f"🟢 Каждые {NEWS_INTERVAL//60} мин → {NEWS_CHANNEL}")
+    await news_set_enabled(True); await m.answer("🟢 Автосбор вкл.")
 @dp.message(Command("news_off"))
 async def cmd_news_off(m):
     if m.from_user.id != ADMIN_ID: return
-    await news_set_enabled(False); await m.answer("🔴 Выкл. Разовый: /news")
-@dp.message(Command("news_check"))
-async def cmd_news_check(m):
-    if m.from_user.id != ADMIN_ID: return
-    st = await m.answer("🔎 Ленты…"); lines = []
-    for t, cfg in NEWS_TOPICS.items():
-        ok = bad = tot = 0
-        for u in list(cfg["feeds"]) + [_gnews(q) for q in cfg["queries"]]:
-            try:
-                raw, _, _ = await _news_http(u); its = _news_parse(raw, u)
-                if its: ok += 1; tot += len(its)
-                else: bad += 1
-            except Exception: bad += 1
-        lines.append(f"{cfg['icon']} {cfg['name']}: ✅{ok} ❌{bad} новостей {tot}")
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT topic, COUNT(*) FROM news_photos GROUP BY topic") as c: ph = {r[0]: r[1] for r in await c.fetchall()}
-    lines.append("🖼 " + ", ".join(f"{c['name']}—{ph.get(t,0)}" for t, c in NEWS_TOPICS.items()))
-    try: await st.edit_text("🔎\n" + escape_html("\n".join(lines)))
-    except Exception: await m.answer("\n".join(lines))
+    await news_set_enabled(False); await m.answer("🔴 Выкл.")
 @dp.message(Command("news_stats"))
 async def cmd_news_stats(m):
     if m.from_user.id != ADMIN_ID: return
@@ -2550,32 +2608,8 @@ async def cmd_news_stats(m):
         async def cnt(s):
             async with db.execute(s) as c: return (await c.fetchone())[0]
         pd = await cnt("SELECT COUNT(*) FROM news_drafts WHERE status='PENDING'"); pb = await cnt("SELECT COUNT(*) FROM news_drafts WHERE status='PUBLISHED'")
-        rj = await cnt("SELECT COUNT(*) FROM news_drafts WHERE status='REJECTED'"); sn = await cnt("SELECT COUNT(*) FROM news_seen")
-    await m.answer(f"📰 {NEWS_CHANNEL}\n{'🟢' if await news_enabled() else '🔴'} {NEWS_INTERVAL//60} мин\n🕓{pd} ✅{pb} ❌{rj} 🧠{sn}")
-@dp.message(Command("news_img"))
-async def cmd_news_img(m):
-    if m.from_user.id != ADMIN_ID: return
-    p = (m.text or "").split(maxsplit=1)
-    if len(p) < 2: await m.answer("/news_img ссылка"); return
-    st = await m.answer("🔎 Картинка…"); page = await _news_resolve_url(p[1].strip()); cands = await _news_article_images(page)
-    lines = [f"{escape_html(page)}", f"Кандидатов: {len(cands)}"]; got = None
-    for i, c in enumerate(cands[:6], 1):
-        d = await _news_download_image(c, referer=page); mk = f"✅ {len(d)//1024}КБ" if d else "❌"
-        if d and not got: got = d
-        lines.append(f"{i}. {mk} {escape_html(c[:90])}")
-    try: await st.edit_text("\n".join(lines)[:4000])
-    except Exception: await m.answer("\n".join(lines)[:4000])
-    if got: await m.answer_photo(photo=BufferedInputFile(got, filename="t.jpg"), caption="✅ Поставим в пост")
-    else: await m.answer("❌ Нет картинки.")
-@dp.message(Command("news_reset"))
-async def cmd_news_reset(m):
-    if not await require_sudo(m): return
-    p = (m.text or "").split(maxsplit=1); t = p[1].strip() if len(p) > 1 else ""
-    if t not in NEWS_TOPICS and t != "all": await m.answer("/news_reset tech|fashion|art|world|all"); return
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("DELETE FROM news_seen") if t == "all" else await db.execute("DELETE FROM news_seen WHERE topic=?", (t,))
-        n = cur.rowcount; await db.commit()
-    await audit(f"♻️ news_reset {t}: {n}"); await m.answer(f"♻️ {n}\n/news")
+        rj = await cnt("SELECT COUNT(*) FROM news_drafts WHERE status='REJECTED'")
+    await m.answer(f"📰 {NEWS_CHANNEL}\n{'🟢' if await news_enabled() else '🔴'}\n🕓{pd} ✅{pb} ❌{rj}")
 def _news_clean_html(raw):
     if not raw: return ""
     t = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", raw); t = re.sub(r"(?s)<[^>]+>", " ", t)
@@ -2621,6 +2655,8 @@ def _news_parse(xb, fu):
             items.append({"title": ti[:NEWS_TITLE_MAX], "summary": _news_clean_html(bd)[:NEWS_SUMMARY_MAX], "url": lk,
                           "source": host, "guid": gd, "dt": pb, "img": urljoin(lk or fu, img) if img else ""})
     return items
+
+# ---------- фоновые циклы ----------
 async def expire_loop():
     while True:
         try:
@@ -2629,12 +2665,25 @@ async def expire_loop():
                 db.row_factory = aiosqlite.Row
                 async with db.execute("SELECT * FROM listings WHERE status IN ('ACTIVE','RESERVED') AND expires_at IS NOT NULL AND expires_at<=?", (now,)) as c: exp = await c.fetchall()
             for ad in exp:
+                if row_get(ad, "status") == "ACTIVE":
+                    async with aiosqlite.connect(DB_PATH) as db:
+                        async with db.execute("SELECT auto_renew, post_balance FROM users WHERE user_id=?", (ad["user_id"],)) as c: u = await c.fetchone()
+                    if u and u[0] and u[1] > 0 and (row_get(ad, "auto_renew_count", 0) or 0) < 3:
+                        async with aiosqlite.connect(DB_PATH) as db:
+                            await db.execute("UPDATE users SET post_balance=post_balance-1 WHERE user_id=?", (ad["user_id"],))
+                            await db.execute("UPDATE listings SET expires_at=?, auto_renew_count=auto_renew_count+1 WHERE id=?", ((utc_now()+timedelta(days=7)).isoformat(), ad["id"]))
+                            await db.commit()
+                        await rebuild_caption(ad, status="АКТУАЛЬНО")
+                        try: await bot.send_message(ad["user_id"], f"🔁 Автопродление «{row_get(ad,'model','')}» на 7 дней.")
+                        except Exception: pass
+                        continue
                 async with aiosqlite.connect(DB_PATH) as db:
                     cur = await db.execute("UPDATE listings SET status='SOLD', is_promoted=0, promoted_until=NULL, reserved_until=NULL WHERE id=? AND status IN ('ACTIVE','RESERVED')", (ad["id"],)); await db.commit()
                     if cur.rowcount == 0: continue
                 await unpin_first_posts(ad); cap = await rebuild_caption(ad, status="ПРОДАНО", promoted=False)
                 async with aiosqlite.connect(DB_PATH) as db:
                     await db.execute("UPDATE listings SET full_caption=? WHERE id=?", (cap, ad["id"])); await db.commit()
+                await notify_favorites(ad["id"], "sold", f"❌ Лот «{row_get(ad,'model','')}» продан/снят.")
                 try:
                     wr = " (было в резерве)" if row_get(ad, "status") == "RESERVED" else ""
                     await bot.send_message(ad["user_id"], f"⏰ Срок «{row_get(ad,'model','')}» закончился{wr}.\nОбъявление снято.\n\nПродлить или оставить проданным?",
@@ -2658,16 +2707,15 @@ async def reserve_loop():
                     await unpin_first_posts(ad); cap = await rebuild_caption(ad, status="ПРОДАНО", promoted=False)
                     async with aiosqlite.connect(DB_PATH) as db:
                         await db.execute("UPDATE listings SET full_caption=? WHERE id=?", (cap, ad["id"])); await db.commit()
-                    try: await bot.send_message(ad["user_id"], f"⏰ Резерв «{row_get(ad,'model','')}» истёк, срок размещения тоже.\nСнято.\n\nПродлить или продано?",
-                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💸 Продлить размещение", callback_data=f"renew_{ad['id']}")],
-                        [InlineKeyboardButton(text="✅ Продано, не продлевать", callback_data=f"confirm_sold_{ad['id']}")]]))
+                    try: await bot.send_message(ad["user_id"], f"⏰ Резерв «{row_get(ad,'model','')}» истёк, срок тоже.\nСнято.",
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💸 Продлить", callback_data=f"renew_{ad['id']}")],
+                        [InlineKeyboardButton(text="✅ Продано", callback_data=f"confirm_sold_{ad['id']}")]]))
                     except Exception: pass
                 else:
                     async with aiosqlite.connect(DB_PATH) as db:
                         await db.execute("UPDATE listings SET status='ACTIVE', reserved_until=NULL WHERE id=?", (ad["id"],)); await db.commit()
                     await rebuild_caption(ad, status="АКТУАЛЬНО")
-                    try: await bot.send_message(ad["user_id"], f"⏰ Резерв «{row_get(ad,'model','')}» истёк. Снова актуально.")
-                    except Exception: pass
+                    await notify_favorites(ad["id"], "unreserve", f"🔒→✅ «{row_get(ad,'model','')}» снова доступен.")
         except Exception as e: log("reserve_loop:", e)
         await asyncio.sleep(60)
 async def buttons_loop():
@@ -2678,8 +2726,7 @@ async def buttons_loop():
                 db.row_factory = aiosqlite.Row
                 async with db.execute("SELECT * FROM listings WHERE status IN ('ACTIVE','RESERVED') ORDER BY id") as c: ads = await c.fetchall()
             for ad in ads:
-                await ensure_save_kb(ad)
-                await asyncio.sleep(1.0)
+                await ensure_save_kb(ad); await asyncio.sleep(1.0)
         except Exception as e: log("buttons_loop:", e)
         await asyncio.sleep(6 * 3600)
 async def unpin_loop():
@@ -2694,8 +2741,6 @@ async def unpin_loop():
                 async with aiosqlite.connect(DB_PATH) as db:
                     await db.execute("UPDATE listings SET is_promoted=0, promoted_until=NULL, full_caption=? WHERE id=?", (cap, ad["id"])); await db.commit()
                 await unpin_first_posts(ad)
-                try: await bot.send_message(ad["user_id"], f"⏰ Закреп «{row_get(ad,'model','')}» истёк.")
-                except Exception: pass
         except Exception as e: log("unpin_loop:", e)
         await asyncio.sleep(60)
 async def backup_loop():
@@ -2723,14 +2768,13 @@ async def watchdog_loop():
         try:
             async with aiosqlite.connect(DB_PATH) as db:
                 async with db.execute("PRAGMA quick_check") as c: res = (await c.fetchone())[0]
-            if res != "ok": await bot.send_message(ADMIN_ID, f"🚨 База повреждена\n<code>{escape_html(res)}</code>\n/sudo → /restore_now")
+            if res != "ok": await bot.send_message(ADMIN_ID, f"🚨 База повреждена\n<code>{escape_html(res)}</code>")
             bu = _env("RENDER_EXTERNAL_URL")
             if not bu: continue
             want = f"{bu}/webhook"; info = await bot.get_webhook_info()
             if info.url != want:
                 await bot.set_webhook(want, secret_token=WEBHOOK_SECRET)
-                await bot.send_message(ADMIN_ID, "🚨 Вебхук изменён! Восстановлен."); await audit("🚨 Вебхук восстановлен")
-            if (info.pending_update_count or 0) > 200: await bot.send_message(ADMIN_ID, f"⚠️ Очередь: {info.pending_update_count}")
+                await bot.send_message(ADMIN_ID, "🚨 Вебхук восстановлен.")
         except Exception as e: log("watchdog:", e)
 async def daily_report_loop():
     last = None
@@ -2744,56 +2788,50 @@ async def daily_report_loop():
         await asyncio.sleep(60)
 async def setup_bot_commands():
     uc = [BotCommand(command="start", description="🏡 Главное меню"), BotCommand(command="menu", description="🏠 Меню"),
-        BotCommand(command="profile", description="🥷🏻 Профиль"), BotCommand(command="my_lots", description="📚 Мои объявления"),
+        BotCommand(command="profile", description="🥷 Профиль"), BotCommand(command="my_lots", description="📚 Мои объявления"),
         BotCommand(command="subs", description="🔔 Подписки"), BotCommand(command="help", description="❓ Помощь"),
         BotCommand(command="ref", description="🎁 Пригласить друга"), BotCommand(command="cancel", description="❌ Отменить")]
     ac = uc + [BotCommand(command="sudo", description="🔓 PIN"), BotCommand(command="security", description="🔐 Защита"),
         BotCommand(command="panic", description="🚨 Закрыть/открыть"), BotCommand(command="backup_status", description="📌 Хранилище"),
         BotCommand(command="backup", description="💾 Бэкап"), BotCommand(command="restore", description="📥 Восстановить"),
         BotCommand(command="restore_now", description="⚡ Из канала"), BotCommand(command="chatid", description="🆔 ID канала"),
-        BotCommand(command="report", description="📊 Отчёт"), BotCommand(command="dbcheck", description="🗂 Таблицы"),
-        BotCommand(command="fix_buttons", description="🔘 Кнопки на посты"), BotCommand(command="ban", description="⛔ Бан"),
+        BotCommand(command="report", description="📊 Сегодня"), BotCommand(command="day", description="📊 За день"),
+        BotCommand(command="week", description="📊 За неделю"), BotCommand(command="weekly", description="📊 Итоги недели"),
+        BotCommand(command="refill", description="👑 Staf баланс"), BotCommand(command="dbcheck", description="🗂 Таблицы"),
+        BotCommand(command="fix_buttons", description="🔘 Кнопки"), BotCommand(command="ban", description="⛔ Бан"),
         BotCommand(command="unban", description="✅ Разбан"), BotCommand(command="balance", description="📦 Баланс"),
         BotCommand(command="news", description="📰 Новости"), BotCommand(command="news_on", description="🟢 Автосбор"),
         BotCommand(command="news_off", description="🔴 Стоп"), BotCommand(command="newsphoto", description="🖼 Фото"),
-        BotCommand(command="news_check", description="🔎 Ленты"), BotCommand(command="news_stats", description="📈 Новости"),
-        BotCommand(command="news_img", description="🔎 Картинка"), BotCommand(command="news_reset", description="♻️ Сброс"),
-        BotCommand(command="stats", description="📊 Статистика"), BotCommand(command="check_ads", description="📋 Объявления"),
-        BotCommand(command="dbinfo", description="🗂 База"), BotCommand(command="broadcast", description="📢 Рассылка"),
-        BotCommand(command="send", description="✉️ Написать"), BotCommand(command="users", description="👥 Пользователи"),
-        BotCommand(command="fix_tags", description="♻️ Посты"), BotCommand(command="chat_clean", description="🧹 Клавиатура"),
-        BotCommand(command="chat_reset", description="♻️ Чат"), BotCommand(command="chat_unpin", description="📌 Открепить"),
-        BotCommand(command="chat_del", description="🗑 Удалить"), BotCommand(command="reload_menu", description="🔄 Меню"),
-        BotCommand(command="avito_status", description="🚘 Авито статус"), BotCommand(command="avito_test", description="🔎 Авито API"),
-        BotCommand(command="avito_start", description="🟢 Авито вкл"), BotCommand(command="avito_stop", description="🔴 Авито выкл"),
-        BotCommand(command="avito_fixtags", description="🏷 Хештеги Авито"), BotCommand(command="avito_auth", description="🔑 Авторизация Авито")]
+        BotCommand(command="news_stats", description="📈 Новости"), BotCommand(command="stats", description="📊 Статистика"),
+        BotCommand(command="check_ads", description="📋 Объявления"), BotCommand(command="dbinfo", description="🗂 База"),
+        BotCommand(command="broadcast", description="📢 Рассылка"), BotCommand(command="send", description="✉️ Написать"),
+        BotCommand(command="users", description="👥 Пользователи"), BotCommand(command="fix_tags", description="♻️ Посты"),
+        BotCommand(command="chat_clean", description="🧹 Клавиатура"), BotCommand(command="chat_reset", description="♻️ Чат"),
+        BotCommand(command="chat_unpin", description="📌 Открепить"), BotCommand(command="chat_del", description="🗑 Удалить"),
+        BotCommand(command="reload_menu", description="🔄 Меню"), BotCommand(command="avito_status", description="🚘 Авито"),
+        BotCommand(command="avito_test", description="🔎 Авито API"), BotCommand(command="avito_auth", description="🔑 Авито вход")]
     for sc, cm in ((BotCommandScopeDefault(), []), (BotCommandScopeAllGroupChats(), []), (BotCommandScopeAllChatAdministrators(), []),
                    (BotCommandScopeAllPrivateChats(), []), (BotCommandScopeChat(chat_id=ADMIN_ID), ac)):
         try: await bot.set_my_commands(cm, scope=sc)
         except Exception as e: log(f"commands {type(sc).__name__}:", e)
 
 # ==================== МОДУЛЬ АВИТО ====================
-AVITO_CLIENT_ID = _env("AVITO_CLIENT_ID")
-AVITO_CLIENT_SECRET = _env("AVITO_CLIENT_SECRET")
+AVITO_CLIENT_ID = _env("AVITO_CLIENT_ID"); AVITO_CLIENT_SECRET = _env("AVITO_CLIENT_SECRET")
 AVITO_ACCOUNT_ID = _env("AVITO_ACCOUNT_ID")
-AVITO_CHANNEL = _env("AVITO_CHANNEL", "@JustTechnic")
-AVITO_CONTACT = _env("AVITO_CONTACT", SUPPORT_CONTACT)
+AVITO_CHANNEL = _env("AVITO_CHANNEL", "@JstBranded"); AVITO_CONTACT = _env("AVITO_CONTACT", SUPPORT_CONTACT)
 AVITO_CHECK_INTERVAL = int(_env("AVITO_CHECK_INTERVAL", "900") or "900")
 AVITO_HOURLY_LIMIT = int(_env("AVITO_HOURLY_LIMIT", "10") or "10")
 AVITO_PER_CYCLE = int(_env("AVITO_PER_CYCLE", "3") or "3")
 AVITO_MAX_PENDING = int(_env("AVITO_MAX_PENDING", "20") or "20")
-AVITO_MAX_PHOTOS = 10
-AVITO_SOLD_MISS_THRESHOLD = int(_env("AVITO_SOLD_MISS_THRESHOLD", "2") or "2")
-AVITO_DROP_GUARD = 0.8
-AVITO_REDIRECT_URI = _env("AVITO_REDIRECT_URI", "")
+AVITO_MAX_PHOTOS = 10; AVITO_SOLD_MISS_THRESHOLD = int(_env("AVITO_SOLD_MISS_THRESHOLD", "2") or "2")
+AVITO_DROP_GUARD = 0.8; AVITO_REDIRECT_URI = _env("AVITO_REDIRECT_URI", "")
 AVITO_TYPE_RULES = [("футбол","Футболка"),("маек|майк","Майка"),("джинс","Джинсы"),("брюк|штаны|штан","Штаны"),
     ("шорт","Шорты"),("юбк","Юбка"),("плать","Платье"),("рубашк","Рубашка"),("свитер|джемпер","Свитер"),
     ("худи|толстовк","Худи"),("куртк|ветровк","Куртка"),("пуховик|пухов","Пуховик"),("пальто","Пальто"),
     ("пиджак|костюм","Костюм"),("кофт","Кофта"),("шапк|кепк|бейсболк","ГоловныеУборы"),("перчатк","Перчатки"),
     ("кроссовк|кеды","Кроссовки"),("ботинк|сапог|туфл","Обувь"),("сумк|рюкзак","Сумки"),("ремн|пояс","Ремни"),
     ("iphone|айфон","iPhone"),("смартфон|телефон","Телефон"),("ноутбук|лэптоп","Ноутбук"),("планшет","Планшет"),
-    ("наушник","Наушники"),("колонк","Колонка"),("часы|watch","Часы"),("телевизор","Телевизор"),("монитор","Монитор"),
-    ("диван","Диван"),("стол","Стол"),("стул","Стулья"),("велосипед|велос","Велосипед")]
+    ("наушник","Наушники"),("колонк","Колонка"),("часы|watch","Часы"),("телевизор","Телевизор"),("монитор","Монитор")]
 def avito_type_tags(norm):
     text = (norm["title"] + " " + norm["description"][:200]).lower(); tags = []
     for pat, tag in AVITO_TYPE_RULES:
@@ -2804,8 +2842,7 @@ def avito_type_tags(norm):
         t = hashtag(norm["category"])
         if t: tags.append(t.lstrip("#"))
     return tags[:2]
-def avito_redirect():
-    return AVITO_REDIRECT_URI or (_env("RENDER_EXTERNAL_URL").rstrip("/") + "/avito_oauth")
+def avito_redirect(): return AVITO_REDIRECT_URI or (_env("RENDER_EXTERNAL_URL").rstrip("/") + "/avito_oauth")
 async def avito_init_db():
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""CREATE TABLE IF NOT EXISTS avito_items (avito_id INTEGER PRIMARY KEY, title TEXT,
@@ -2814,11 +2851,6 @@ async def avito_init_db():
             photo_ids TEXT, imported_at TIMESTAMP, updated_at TIMESTAMP)""")
         await db.execute("CREATE TABLE IF NOT EXISTS avito_state (key TEXT PRIMARY KEY, value TEXT)")
         await db.commit()
-        async with db.execute("PRAGMA table_info(avito_items)") as c: cols = {r[1] for r in await c.fetchall()}
-        if cols:
-            for col, ct in (("category","TEXT"),("admin_message_id","INTEGER"),("photo_ids","TEXT")):
-                if col not in cols: await db.execute(f"ALTER TABLE avito_items ADD COLUMN {col} {ct}")
-            await db.commit()
 async def avito_state_get(k, d=None):
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT value FROM avito_state WHERE key=?", (k,)) as c: r = await c.fetchone()
@@ -2850,7 +2882,7 @@ async def avito_api_get(path, params=None):
                 async with s.get("https://api.avito.ru"+path, params=params, headers={"Authorization": f"Bearer {tok}"},
                                  timeout=aiohttp.ClientTimeout(total=30)) as r:
                     if r.status == 401 and att == 0: continue
-                    if r.status != 200: log(f"Avito {r.status}: {scrub((await r.text())[:200])}"); return None
+                    if r.status != 200: log(f"Avito {r.status}"); return None
                     return await r.json()
         except Exception as e: log("avito api:", e); return None
     return None
@@ -2913,10 +2945,7 @@ async def avito_send_draft(norm):
             msgs = await bot.send_media_group(ADMIN_ID, media=[InputMediaPhoto(media=BufferedInputFile(b, filename=f"av{i}.jpg"),
                 caption=cap if i == 0 else None, parse_mode="HTML" if i == 0 else None) for i, b in enumerate(photos)])
             amid = msgs[0].message_id; fids = [mm.photo[-1].file_id for mm in msgs if getattr(mm, "photo", None)]
-            await asyncio.sleep(1)
-            try: await bot.edit_message_reply_markup(chat_id=ADMIN_ID, message_id=amid, reply_markup=kb)
-            except Exception:
-                await bot.send_message(ADMIN_ID, f"⬆️ Черновик #{norm['id']} — действие:", reply_markup=kb)
+            await bot.send_message(ADMIN_ID, f"⬆️ Черновик #{norm['id']} — действие:", reply_markup=kb)
         elif len(photos) == 1:
             mm = await bot.send_photo(ADMIN_ID, photo=BufferedInputFile(photos[0], filename="av.jpg"), caption=cap, parse_mode="HTML", reply_markup=kb)
             amid = mm.message_id; fids = [mm.photo[-1].file_id]
@@ -2926,33 +2955,24 @@ async def avito_send_draft(norm):
     except Exception as e: log("avito draft:", e); return None, None, []
 async def avito_oauth_handler(request):
     code = request.query.get("code"); err = request.query.get("error")
-    if err or not code:
-        return web.Response(text=f"❌ Ошибка: {err or 'нет code'}", content_type="text/html; charset=utf-8")
-    data = {"grant_type": "authorization_code", "client_id": AVITO_CLIENT_ID,
-            "client_secret": AVITO_CLIENT_SECRET, "code": code, "redirect_uri": avito_redirect()}
+    if err or not code: return web.Response(text=f"❌ {err or 'нет code'}", content_type="text/html; charset=utf-8")
+    data = {"grant_type": "authorization_code", "client_id": AVITO_CLIENT_ID, "client_secret": AVITO_CLIENT_SECRET,
+            "code": code, "redirect_uri": avito_redirect()}
     try:
         async with aiohttp.ClientSession() as s:
             async with s.post("https://api.avito.ru/token", data=data, timeout=aiohttp.ClientTimeout(total=20)) as r: js = await r.json()
-        if "access_token" not in js:
-            return web.Response(text=f"❌ Avito: {js.get('error_description') or js}", content_type="text/html; charset=utf-8")
-        await avito_state_set("access_token", js["access_token"])
-        await avito_state_set("expires_at", time.time() + int(js.get("expires_in", 86400)))
+        if "access_token" not in js: return web.Response(text=f"❌ {js.get('error_description') or js}", content_type="text/html; charset=utf-8")
+        await avito_state_set("access_token", js["access_token"]); await avito_state_set("expires_at", time.time()+int(js.get("expires_in", 86400)))
         if js.get("refresh_token"): await avito_state_set("saved_refresh", js["refresh_token"])
-        await audit("🚘 Авито: токен получен через браузер")
-        return web.Response(text="✅ Токен Авито получен и сохранён.<br>Окно можно закрыть.", content_type="text/html; charset=utf-8")
-    except Exception as e:
-        return web.Response(text=f"❌ {escape_html(scrub(e))}", content_type="text/html; charset=utf-8")
+        await audit("🚘 Авито: токен получен")
+        return web.Response(text="✅ Токен Авито получен.<br>Окно можно закрыть.", content_type="text/html; charset=utf-8")
+    except Exception as e: return web.Response(text=f"❌ {escape_html(scrub(e))}", content_type="text/html; charset=utf-8")
 @dp.message(Command("avito_auth"))
 async def cmd_avito_auth(m):
     if m.from_user.id != ADMIN_ID: return
-    if not AVITO_CLIENT_ID:
-        await m.answer("❌ Сначала задайте AVITO_CLIENT_ID и AVITO_CLIENT_SECRET в Render."); return
-    link = (f"https://www.avito.ru/avito-oauth?response_type=code&client_id={AVITO_CLIENT_ID}"
-            f"&redirect_uri={quote(avito_redirect())}")
-    await m.answer(f"🔑 Авторизация Авито\n\n1. Откройте ссылку:\n{link}\n\n"
-        "2. Войдите в аккаунт и нажмите «Разрешить»\n"
-        "3. Страница напишет «✅ Токен получен» — готово\n\n"
-        f"Redirect URI в приложении Авито должен быть:\n<code>{avito_redirect()}</code>", parse_mode="HTML")
+    if not AVITO_CLIENT_ID: await m.answer("❌ Задайте AVITO_CLIENT_ID и SECRET в Render."); return
+    link = f"https://www.avito.ru/avito-oauth?response_type=code&client_id={AVITO_CLIENT_ID}&redirect_uri={quote(avito_redirect())}"
+    await m.answer(f"🔑 Авторизация Авито\n1. Откройте:\n{link}\n2. Войдите → «Разрешить»\n\nRedirect URI:\n<code>{avito_redirect()}</code>", parse_mode="HTML")
 @dp.callback_query(F.data.startswith("avito_pub_"))
 async def cb_avito_pub(cb):
     if cb.from_user.id != ADMIN_ID: await safe_answer(cb, "Нет доступа", show_alert=True); return
@@ -2976,8 +2996,6 @@ async def cb_avito_pub(cb):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE avito_items SET status='ACTIVE', channel=?, message_id=?, updated_at=? WHERE avito_id=?",
                          (AVITO_CHANNEL, mid, utc_now().isoformat(), aid)); await db.commit()
-    try: await bot.edit_message_caption(chat_id=ADMIN_ID, message_id=row["admin_message_id"], caption=cap+"\n\n✅ Опубликовано", parse_mode="HTML", reply_markup=None)
-    except Exception: pass
     await audit(f"🚘 Авито #{aid} → {AVITO_CHANNEL}"); await safe_answer(cb, "Опубликовано")
 @dp.callback_query(F.data.startswith("avito_rej_"))
 async def cb_avito_rej(cb):
@@ -2985,12 +3003,7 @@ async def cb_avito_rej(cb):
     try: aid = int(cb.data.split("_")[2])
     except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
     async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        async with db.execute("SELECT * FROM avito_items WHERE avito_id=?", (aid,)) as c: row = await c.fetchone()
-        if not row or row["status"] != "PENDING": await safe_answer(cb, "Уже обработан.", show_alert=True); return
         await db.execute("UPDATE avito_items SET status='REJECTED', updated_at=? WHERE avito_id=?", (utc_now().isoformat(), aid)); await db.commit()
-    try: await bot.edit_message_caption(chat_id=ADMIN_ID, message_id=row["admin_message_id"], caption=(row["caption"] or "")+"\n\n❌ Отклонено", parse_mode="HTML", reply_markup=None)
-    except Exception: pass
     await safe_answer(cb, "Отклонено")
 @dp.callback_query(F.data.startswith("avito_edit_"))
 async def cb_avito_edit(cb, state):
@@ -2998,7 +3011,7 @@ async def cb_avito_edit(cb, state):
     try: aid = int(cb.data.split("_")[2])
     except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
     await state.set_state(AvitoEdit.waiting_text); await state.update_data(avito_id=aid)
-    await cb.message.answer(f"✏️ Черновик Авито #{aid}\n1 строка — заголовок, остальное — описание.\nЦена, хештеги, контакт — сами.\n/cancel — отмена")
+    await cb.message.answer(f"✏️ #{aid}: 1 строка — заголовок, остальное — описание.\n/cancel")
     await safe_answer(cb)
 @dp.message(AvitoEdit.waiting_text, F.text, F.from_user.id == ADMIN_ID)
 async def avito_edit_text(m, state):
@@ -3016,17 +3029,14 @@ async def avito_edit_text(m, state):
     cap, _, _ = avito_caption(norm, "ACTIVE")
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE avito_items SET caption=? WHERE avito_id=?", (cap, aid)); await db.commit()
-    try:
-        await bot.edit_message_caption(chat_id=ADMIN_ID, message_id=row["admin_message_id"], caption=cap, parse_mode="HTML", reply_markup=avito_draft_kb(aid))
-        await m.answer("✅ Обновлён. Жмите «✅ Опубликовать».")
-    except Exception: await m.answer("✅ Сохранено, но черновик выше не обновился.")
+    await m.answer("✅ Сохранено. Жмите «✅ Опубликовать».")
 async def avito_set_status(row, new_status):
     cap = row["caption"] or ""; parts = cap.split("\n", 1)
     nf = "✅ АКТУАЛЬНО" if new_status == "ACTIVE" else "🔴 ПРОДАНО"
     nc = nf + ("\n" + parts[1] if len(parts) > 1 else "")
     try: await bot.edit_message_caption(chat_id=row["channel"], message_id=row["message_id"], caption=nc, parse_mode="HTML")
     except Exception as e:
-        if "message is not modified" not in str(e).lower(): log(f"avito edit {row['message_id']}:", e)
+        if "message is not modified" not in str(e).lower(): log(f"avito edit:", e)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE avito_items SET status=?, caption=?, updated_at=? WHERE avito_id=?", (new_status, nc, utc_now().isoformat(), row["avito_id"])); await db.commit()
 async def avito_loop():
@@ -3039,13 +3049,12 @@ async def avito_loop():
                 await asyncio.sleep(AVITO_CHECK_INTERVAL); continue
             items = await avito_fetch_all_items()
             if items is None:
-                log("avito: fetch failed"); await asyncio.sleep(AVITO_CHECK_INTERVAL); continue
+                await asyncio.sleep(AVITO_CHECK_INTERVAL); continue
             norm = [avito_normalize(i) for i in items if isinstance(i, dict) and i.get("id")]
             act = [n for n in norm if n["status"] == "active"]
             prev = int(await avito_state_get("prev_active", "0") or 0)
             guard = bool(prev) and len(act) < prev * AVITO_DROP_GUARD
-            if guard:
-                log(f"avito: drop {prev}->{len(act)}"); await audit(f"⚠️ Авито: активных {prev} → {len(act)}, ПРОДАНО не ставим")
+            if guard: await audit(f"⚠️ Авито: активных {prev} → {len(act)}, ПРОДАНО не ставим")
             await avito_state_set("prev_active", len(act))
             amap = {n["id"]: n for n in norm}
             async with aiosqlite.connect(DB_PATH) as db:
@@ -3083,65 +3092,462 @@ async def avito_loop():
                                 (n["id"], n["title"], n["price"], n["description"], "PENDING", "", 0, cap, n.get("category", ""), amid, ",".join(fids), utc_now().isoformat(), utc_now().isoformat())); await db.commit()
                         created += 1; cnt += 1; pend += 1; known.add(n["id"]); await asyncio.sleep(2)
                 await avito_state_set("hour_bucket", bk); await avito_state_set("hour_count", cnt)
-                if created: log(f"avito: {created} черновиков")
             await avito_state_set("last_sync", utc_now().isoformat())
         except Exception as e: log("avito_loop:", e)
         await asyncio.sleep(AVITO_CHECK_INTERVAL)
 @dp.message(Command("avito_status"))
 async def cmd_avito_status(m):
     if m.from_user.id != ADMIN_ID: return
+    await avito_init_db()
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT COUNT(*) FROM avito_items") as c: tot = (await c.fetchone())[0]
-        async with db.execute("SELECT COUNT(*) FROM avito_items WHERE status='ACTIVE'") as c: a = (await c.fetchone())[0]
-        async with db.execute("SELECT COUNT(*) FROM avito_items WHERE status='SOLD'") as c: s = (await c.fetchone())[0]
         async with db.execute("SELECT COUNT(*) FROM avito_items WHERE status='PENDING'") as c: p = (await c.fetchone())[0]
     en = (await avito_state_get("enabled", "1")) == "1"; tk = "✅" if await avito_get_token() else "❌"
-    await m.answer(f"🚘 Авито\nСинхрон: {'🟢' if en else '🔴'}\nТокен: {tk}\nКанал: {AVITO_CHANNEL}\n"
-                   f"Импорт: {tot} (🟢{a} 🔴{s} 🕓{p})\nПоследняя: {await avito_state_get('last_sync', '—')}\n"
-                   f"Темп: {AVITO_PER_CYCLE}/цикл {AVITO_HOURLY_LIMIT}/час\nALLOW_IMPORT: {'1 ✅' if _env('ALLOW_IMPORT','0')=='1' else '0 ⛔'}")
+    await m.answer(f"🚘 Авито\nСинхрон: {'🟢' if en else '🔴'}\nТокен: {tk}\nКанал: {AVITO_CHANNEL}\nИмпорт: {tot} (🕓{p})\nALLOW_IMPORT: {_env('ALLOW_IMPORT','0')}")
 @dp.message(Command("avito_start"))
 async def cmd_avito_start(m):
     if not await require_sudo(m): return
-    await avito_state_set("enabled", "1"); await m.answer("🟢 Авито включено.")
+    await avito_init_db(); await avito_state_set("enabled", "1"); await m.answer("🟢 Авито включено.")
 @dp.message(Command("avito_stop"))
 async def cmd_avito_stop(m):
     if not await require_sudo(m): return
-    await avito_state_set("enabled", "0"); await m.answer("🔴 Авито выключено.")
+    await avito_init_db(); await avito_state_set("enabled", "0"); await m.answer("🔴 Авито выключено.")
 @dp.message(Command("avito_test"))
 async def cmd_avito_test(m):
     if not await require_sudo(m): return
     st = await m.answer("🔎 API Авито…"); items = await avito_fetch_all_items()
-    if items is None: await st.edit_text("❌ Не удалось.\nПроверьте CLIENT_ID/SECRET/ACCOUNT_ID или пройдите /avito_auth"); return
+    if items is None: await st.edit_text("❌ Не удалось. Проверьте ключи или /avito_auth"); return
     a = sum(1 for i in items if isinstance(i, dict) and str(i.get("status", "")).lower() == "active")
     sm = next((i for i in items if isinstance(i, dict)), None)
     t = f"✅ Записей: {len(items)}\nАктивных: {a}"
     if sm:
-        n = avito_normalize(sm); t += f"\nПример: {n['title'][:60]} | {n['price']} ₽ | фото {len(n['images'])} | {n['status']}\nТеги: {' '.join('#'+x for x in avito_type_tags(n)) or '—'}"
+        n = avito_normalize(sm); t += f"\nПример: {n['title'][:60]} | {n['price']} ₽\nТеги: {' '.join('#'+x for x in avito_type_tags(n)) or '—'}"
     await st.edit_text(t)
-@dp.message(Command("avito_fixtags"))
-async def cmd_avito_fixtags(m):
-    if not await require_sudo(m): return
+
+# ==================== МОДУЛЬ EXTRAS ====================
+def _norm_txt(s):
+    s = (s or "").lower(); s = re.sub(r"[^0-9a-zа-яё]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+async def dup_check(data, uid):
+    title = _norm_txt(data.get("model")); desc = _norm_txt(data.get("description"))
+    blob = (title + " " + desc).strip(); best = (0.0, None, False)
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        async with db.execute("SELECT * FROM avito_items") as c: rows = await c.fetchall()
-    if not rows: await m.answer("Нет постов."); return
-    st = await m.answer(f"🏷 0/{len(rows)}"); ok = fail = 0
-    for i, row in enumerate(rows, 1):
-        norm = {"id": row["avito_id"], "title": row["title"] or "", "description": row["description"] or "",
-                "price": row["price"] or 0, "category": row["category"] or ""}
-        cap, _, _ = avito_caption(norm, row["status"])
-        try:
-            await bot.edit_message_caption(chat_id=row["channel"], message_id=row["message_id"], caption=cap, parse_mode="HTML"); ok += 1
-        except Exception as e:
-            if "message is not modified" in str(e).lower(): ok += 1
-            else: fail += 1; log(f"avito_fixtags {row['avito_id']}:", e)
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("UPDATE avito_items SET caption=? WHERE avito_id=?", (cap, row["avito_id"])); await db.commit()
-        await asyncio.sleep(0.4)
-        if i % 20 == 0:
-            try: await st.edit_text(f"🏷 {i}/{len(rows)}")
+        async with db.execute("SELECT id, user_id, model, description, price FROM listings WHERE status IN ('PENDING_MODERATION','ACTIVE','RESERVED')") as c: rows = await c.fetchall()
+    for r in rows:
+        rt = _norm_txt(r["model"]); rd = _norm_txt(r["description"]); rb = (rt+" "+rd).strip()
+        same = (r["user_id"] == uid)
+        ratio = difflib.SequenceMatcher(None, blob, rb).ratio() if blob and rb else 0.0
+        tratio = difflib.SequenceMatcher(None, title, rt).ratio() if title and rt else 0.0
+        score = max(ratio, tratio if same else 0.0)
+        if same and tratio >= 0.85: score = max(score, 0.95)
+        if not same and tratio >= 0.9 and str(r["price"]) == str(data.get("price")): score = max(score, 0.8)
+        if score > best[0]: best = (score, r["id"], same)
+    score, mid, same = best
+    if same and score >= 0.9: return "auto", mid, score
+    if score >= 0.7: return "warn", mid, score
+    return "ok", None, score
+async def bump_stat(lid, field):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT OR IGNORE INTO listing_stats (listing_id) VALUES (?)", (lid,))
+        await db.execute(f"UPDATE listing_stats SET {field}={field}+1 WHERE listing_id=?", (lid,)); await db.commit()
+async def get_rating(uid):
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT AVG(rating), COUNT(*) FROM reviews WHERE target_id=? AND status='APPROVED'", (uid,)) as c: r = await c.fetchone()
+    return (round(r[0], 1) if r and r[0] else 0.0), (r[1] if r else 0)
+async def notify_favorites(lid, kind, text):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT f.user_id FROM favorites f JOIN users u ON u.user_id=f.user_id WHERE f.listing_id=? AND IFNULL(u.notify_fav,1)=1", (lid,)) as c: uids = [r[0] for r in await c.fetchall()]
+        since = (utc_now()-timedelta(hours=24)).isoformat()
+        for uid in uids:
+            async with db.execute("SELECT 1 FROM notify_log WHERE user_id=? AND listing_id=? AND kind=? AND created_at>=?", (uid, lid, kind, since)) as c:
+                if await c.fetchone(): continue
+            await db.execute("INSERT INTO notify_log (user_id, listing_id, kind, created_at) VALUES (?,?,?,?)", (uid, lid, kind, utc_now().isoformat())); await db.commit()
+            try: await bot.send_message(uid, text)
             except Exception: pass
-    await m.answer(f"✅ {ok}\n❌ {fail}")
+async def get_stats(lid):
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT views, impressions FROM listing_stats WHERE listing_id=?", (lid,)) as c: s = await c.fetchone()
+        async with db.execute("SELECT COUNT(*) FROM favorites WHERE listing_id=?", (lid,)) as c: sv = (await c.fetchone())[0]
+        async with db.execute("SELECT created_at FROM listings WHERE id=?", (lid,)) as c: r = await c.fetchone()
+    days = 0
+    if r and r[0]:
+        try: days = (utc_now()-datetime.fromisoformat(r[0])).days
+        except Exception: days = 0
+    return (s[0] if s else 0), (s[1] if s else 0), sv, days
+@dp.callback_query(F.data.startswith("lotstats_"))
+async def cb_lotstats(cb):
+    try: lid = int(cb.data.split("_")[1])
+    except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
+    v, imp, sv, days = await get_stats(lid)
+    await cb.message.answer(f"📊 Статистика #{lid}\n⭐️ Сохранений: {sv}\n👁 Открытий: {v}\n🔍 Показов: {imp}\n📅 Дней: {days}")
+    await safe_answer(cb)
+@dp.callback_query(F.data.startswith("editlot_"))
+async def cb_editlot(cb, state):
+    try: lid = int(cb.data.split("_")[1])
+    except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM listings WHERE id=? AND user_id=?", (lid, cb.from_user.id)) as c: ad = await c.fetchone()
+    if not ad or row_get(ad, "status") not in ("ACTIVE", "RESERVED"): await safe_answer(cb, "Только активные.", show_alert=True); return
+    await state.update_data(edit_lot=lid, mod_edit=0)
+    await cb.message.answer(f"✏️ #{lid}: что меняем?", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💸 Цена", callback_data="editf_price"), InlineKeyboardButton(text="📃 Описание", callback_data="editf_description")],
+        [InlineKeyboardButton(text="📦 Название", callback_data="editf_model"), InlineKeyboardButton(text="🌇 Город", callback_data="editf_city")],
+        [InlineKeyboardButton(text="🚛 Доставка", callback_data="editf_delivery")],
+        [InlineKeyboardButton(text="↩️ Отмена", callback_data="main_menu")]]))
+    await safe_answer(cb)
+@dp.callback_query(F.data.startswith("modedit_"))
+async def cb_modedit(cb, state):
+    if cb.from_user.id != ADMIN_ID: await safe_answer(cb, "Нет доступа", show_alert=True); return
+    try: lid = int(cb.data.split("_")[1])
+    except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM listings WHERE id=? AND status='PENDING_MODERATION'", (lid,)) as c: ad = await c.fetchone()
+    if not ad: await safe_answer(cb, "Лот не на модерации.", show_alert=True); return
+    await state.update_data(edit_lot=lid, mod_edit=1)
+    await cb.message.answer(f"✏️ Правка модерации #{lid}", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💸 Цена", callback_data="editf_price"), InlineKeyboardButton(text="📃 Описание", callback_data="editf_description")],
+        [InlineKeyboardButton(text="📦 Название", callback_data="editf_model"), InlineKeyboardButton(text="🌇 Город", callback_data="editf_city")],
+        [InlineKeyboardButton(text="🚛 Доставка", callback_data="editf_delivery")],
+        [InlineKeyboardButton(text="↩️ Отмена", callback_data="main_menu")]]))
+    await safe_answer(cb)
+@dp.callback_query(F.data.startswith("editf_"))
+async def cb_editf(cb, state):
+    f = cb.data.split("_", 1)[1]
+    await state.update_data(edit_field=f); await state.set_state(LotEdit.waiting_value)
+    names = {"price": "цену (цифрами)", "description": "описание", "model": "название", "city": "город", "delivery": "доставку"}
+    await cb.message.answer(f"Введите новое значение: {names.get(f, f)}"); await safe_answer(cb)
+async def send_mod_card(lid, note=""):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM listings WHERE id=?", (lid,)) as c: ad = await c.fetchone()
+    if not ad: return
+    s = get_section(ad)
+    at = (f"🔔 #{lid}" + (f" ({note})" if note else "") + f"\n{s} → {row_get(ad,'category','')}\nНазвание: {row_get(ad,'model','')}\n"
+          f"Цена: {row_get(ad,'price','')} | Город: {row_get(ad,'city','')}\nОписание: {row_get(ad,'description','')}")
+    lvl, mid_, ratio = await dup_check({"model": row_get(ad,'model'), "description": row_get(ad,'description'), "price": row_get(ad,'price')}, ad["user_id"])
+    if lvl == "warn": at += f"\n⚠️ Похоже на #{mid_} ({int(ratio*100)}%)"
+    akb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Одобрено", callback_data=f"approve_{lid}")],
+        [InlineKeyboardButton(text="❌ Не одобрено", callback_data=f"reject_{lid}")],
+        [InlineKeyboardButton(text="✏️ Редактировать", callback_data=f"modedit_{lid}")]])
+    await bot.send_message(ADMIN_ID, at, reply_markup=akb)
+@dp.message(LotEdit.waiting_value, F.text)
+async def lot_edit_value(m, state):
+    d = await state.get_data(); lid = d.get("edit_lot"); f = d.get("edit_field")
+    mod = d.get("mod_edit") and m.from_user.id == ADMIN_ID
+    val = (m.text or "").strip()
+    if not val: await m.answer("Пусто."); return
+    if f == "price":
+        val = val.replace(" ", "").replace(",", "")
+        if not val.isdigit(): await m.answer("Цену цифрами."); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        if mod:
+            async with db.execute("SELECT * FROM listings WHERE id=?", (lid,)) as c: ad = await c.fetchone()
+        else:
+            async with db.execute("SELECT * FROM listings WHERE id=? AND user_id=?", (lid, m.from_user.id)) as c: ad = await c.fetchone()
+        if not ad: await state.clear(); await m.answer("Не найдено."); return
+        old = row_get(ad, f, "")
+        if f == "price" and val != str(old):
+            await db.execute("INSERT INTO price_history (listing_id, old_price, new_price, created_at) VALUES (?,?,?,?)", (lid, str(old), val, utc_now().isoformat()))
+        await db.execute(f"UPDATE listings SET {f}=? WHERE id=?", (val, lid)); await db.commit()
+    await state.clear()
+    if mod:
+        await send_mod_card(lid, note="обновлено"); await m.answer("✅ Обновлено, карточка ниже."); return
+    cap = await rebuild_caption(ad, status=("ЗАРЕЗЕРВИРОВАНО" if row_get(ad, "status") == "RESERVED" else "АКТУАЛЬНО"))
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE listings SET full_caption=? WHERE id=?", (cap, lid)); await db.commit()
+    await m.answer(f"✅ Обновлено: {f}.")
+    if f == "price":
+        try:
+            if int(val) < int(old): await notify_favorites(lid, "price", f"💸 Цена снижена: «{row_get(ad,'model','')}» — {old} → {val} ₽")
+        except Exception: pass
+@dp.callback_query(F.data == "tg_autorenew")
+async def cb_tg_autorenew(cb):
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT auto_renew FROM users WHERE user_id=?", (cb.from_user.id,)) as c: r = await c.fetchone()
+        cur = r[0] if r else 0
+        await db.execute("UPDATE users SET auto_renew=? WHERE user_id=?", (0 if cur else 1, cb.from_user.id)); await db.commit()
+    await safe_answer(cb, "🔁 Автопродление " + ("выкл" if cur else "вкл"), show_alert=True)
+@dp.callback_query(F.data == "tg_notifyfav")
+async def cb_tg_notifyfav(cb):
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT notify_fav FROM users WHERE user_id=?", (cb.from_user.id,)) as c: r = await c.fetchone()
+        cur = r[0] if r else 1
+        await db.execute("UPDATE users SET notify_fav=? WHERE user_id=?", (0 if cur else 1, cb.from_user.id)); await db.commit()
+    await safe_answer(cb, "🔔 Уведомления " + ("выкл" if cur else "вкл"), show_alert=True)
+@dp.callback_query(F.data == "ref_top")
+async def cb_ref_top(cb):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT referrer_id, COUNT(*) c FROM users WHERE referrer_id IS NOT NULL AND IFNULL(show_in_top,1)=1 GROUP BY referrer_id ORDER BY c DESC LIMIT 10") as c: rows = await c.fetchall()
+    lines = []
+    for i, r in enumerate(rows, 1):
+        try: ch = await bot.get_chat(r["referrer_id"]); nm = ch.first_name or "user"
+        except Exception: nm = "user"
+        lines.append(f"{i}. {nm} — {r['c']}" + (" ← вы" if r["referrer_id"] == cb.from_user.id else ""))
+    await cb.message.answer("🏆 Топ пригласивших:\n" + ("\n".join(lines) or "пока пусто")); await safe_answer(cb)
+async def relist_activate(lid, uid, charge_id=None):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM listings WHERE id=? AND user_id=?", (lid, uid)) as c: ad = await c.fetchone()
+    if not ad: return False
+    cap = await rebuild_caption(ad, status="АКТУАЛЬНО"); ne = (utc_now()+timedelta(days=7)).isoformat()
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE listings SET status='ACTIVE', is_trial=0, expires_at=?, reserved_until=NULL, auto_renew_count=0, charge_id=?, full_caption=? WHERE id=?",
+                         (ne, charge_id, cap, lid)); await db.commit()
+    return True
+@dp.callback_query(F.data.startswith("relistbal_"))
+async def cb_relistbal(cb):
+    try: lid = int(cb.data.split("_")[1])
+    except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM listings WHERE id=? AND user_id=? AND status='SOLD'", (lid, cb.from_user.id)) as c: ad = await c.fetchone()
+        async with db.execute("SELECT post_balance FROM users WHERE user_id=?", (cb.from_user.id,)) as c: r = await c.fetchone()
+        bal = r[0] if r else 0
+    if not ad: await safe_answer(cb, "Не найдено.", show_alert=True); return
+    if bal <= 0: await safe_answer(cb, "Нет постов в балансе.", show_alert=True); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET post_balance=post_balance-1 WHERE user_id=?", (cb.from_user.id,)); await db.commit()
+    ok = await relist_activate(lid, cb.from_user.id)
+    await cb.message.answer(f"✅ Перевыставлено из баланса. Остаток: {bal-1}." if ok else "❌ Лот не найден."); await safe_answer(cb)
+@dp.callback_query(F.data.startswith("reliststars_"))
+async def cb_reliststars(cb, state):
+    try: lid = int(cb.data.split("_")[1])
+    except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
+    await state.update_data(paid_context="relist", relist_lot_id=lid)
+    await bot.send_invoice(chat_id=cb.from_user.id, title="Перевыставка", description="7 дней в канале",
+        payload=f"relist_{lid}_{cb.from_user.id}", currency="XTR", prices=[LabeledPrice(label="XTR", amount=STARS_PRICE)], provider_token=""); await safe_answer(cb)
+@dp.callback_query(F.data.startswith("relistdp_"))
+async def cb_relistdp(cb, state):
+    try: lid = int(cb.data.split("_")[1])
+    except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
+    await state.update_data(paid_context="relist", relist_lot_id=lid, donatepay_pending=False)
+    await cb.message.answer("💸 Оплатите 25₽ и нажмите «✅ Готово».", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💸 Оплата", url=DONATEPAY_PAGE_URL)], [InlineKeyboardButton(text="✅ Готово", callback_data="donatepay_done")],
+        [InlineKeyboardButton(text="↩️ Отмена", callback_data="main_menu")]])); await safe_answer(cb)
+@dp.callback_query(F.data.startswith("relist_"))
+async def cb_relist(cb, state):
+    try: lid = int(cb.data.split("_")[1])
+    except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM listings WHERE id=? AND user_id=? AND status='SOLD'", (lid, cb.from_user.id)) as c: ad = await c.fetchone()
+        async with db.execute("SELECT post_balance FROM users WHERE user_id=?", (cb.from_user.id,)) as c: r = await c.fetchone()
+        bal = r[0] if r else 0
+    if not ad: await safe_answer(cb, "Только проданное/снятое.", show_alert=True); return
+    await state.update_data(paid_context="relist", relist_lot_id=lid, donatepay_pending=False)
+    kb = []
+    if bal > 0: kb.append([InlineKeyboardButton(text=f"📦 Из баланса (1 пост, у вас {bal})", callback_data=f"relistbal_{lid}")])
+    kb.append([InlineKeyboardButton(text="25⭐️", callback_data=f"reliststars_{lid}")])
+    kb.append([InlineKeyboardButton(text="25₽", callback_data=f"relistdp_{lid}")])
+    kb.append([InlineKeyboardButton(text="↩️ Отмена", callback_data="main_menu")])
+    await cb.message.answer(f"🔄 Перевыставка «{row_get(ad,'model','')}» на 7 дней.\nОплата:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb)); await safe_answer(cb)
+@dp.callback_query(F.data.startswith("dealreq_"))
+async def cb_dealreq(cb):
+    try: lid = int(cb.data.split("_")[1])
+    except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM listings WHERE id=?", (lid,)) as c: ad = await c.fetchone()
+        if not ad or row_get(ad, "status") not in ("ACTIVE", "RESERVED"): await safe_answer(cb, "Лот недоступен.", show_alert=True); return
+        if ad["user_id"] == cb.from_user.id: await safe_answer(cb, "Это ваш лот.", show_alert=True); return
+        cur = await db.execute("INSERT INTO deals (listing_id, buyer_id, seller_id, status, created_at) VALUES (?,?,?,'REQUESTED',?)",
+                               (lid, cb.from_user.id, ad["user_id"], utc_now().isoformat())); await db.commit(); did = cur.lastrowid
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Принять", callback_data=f"dealacc_{did}"), InlineKeyboardButton(text="❌ Отклонить", callback_data=f"dealdec_{did}")]])
+    try: await bot.send_message(ad["user_id"], f"🤝 Хотят купить «{row_get(ad,'model','')}». Принять?", reply_markup=kb)
+    except Exception: pass
+    await safe_answer(cb, "Запрос отправлен.", show_alert=True)
+@dp.callback_query(F.data.startswith("dealacc_"))
+async def cb_dealacc(cb):
+    try: did = int(cb.data.split("_")[1])
+    except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM deals WHERE id=?", (did,)) as c: dl = await c.fetchone()
+        if not dl or dl["seller_id"] != cb.from_user.id or dl["status"] != "REQUESTED": await safe_answer(cb, "Недоступно.", show_alert=True); return
+        await db.execute("UPDATE deals SET status='AGREED' WHERE id=?", (did,)); await db.commit()
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Сделка состоялась", callback_data=f"dealdone_{did}")],
+        [InlineKeyboardButton(text="❌ Сделка сорвалась", callback_data=f"dealfail_{did}")]])
+    try: await bot.send_message(dl["buyer_id"], "🤝 Продавец принял. После встречи нажмите «Состоялась».", reply_markup=kb)
+    except Exception: pass
+    try: await bot.send_message(dl["seller_id"], "✅ Принято. После встречи нажмите «Состоялась».", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Сделка состоялась", callback_data=f"dealdone_{did}")]]))
+    except Exception: pass
+    await safe_answer(cb, "Принято.")
+@dp.callback_query(F.data.startswith("dealdec_"))
+async def cb_dealdec(cb):
+    try: did = int(cb.data.split("_")[1])
+    except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM deals WHERE id=?", (did,)) as c: dl = await c.fetchone()
+        if not dl or dl["seller_id"] != cb.from_user.id: await safe_answer(cb, "Недоступно.", show_alert=True); return
+        await db.execute("UPDATE deals SET status='DECLINED' WHERE id=?", (did,)); await db.commit()
+    try: await bot.send_message(dl["buyer_id"], "❌ Продавец отклонил сделку.")
+    except Exception: pass
+    await safe_answer(cb, "Отклонено.")
+@dp.callback_query(F.data.startswith("dealfail_"))
+async def cb_dealfail(cb):
+    try: did = int(cb.data.split("_")[1])
+    except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM deals WHERE id=?", (did,)) as c: dl = await c.fetchone()
+        if not dl or cb.from_user.id != dl["buyer_id"] or dl["status"] not in ("REQUESTED", "AGREED"): await safe_answer(cb, "Недоступно.", show_alert=True); return
+        await db.execute("UPDATE deals SET status='FAILED' WHERE id=?", (did,)); await db.commit()
+    try: await bot.send_message(dl["seller_id"], "❌ Покупатель отметил сделку сорванной. Возможен негативный отзыв (через модерацию).")
+    except Exception: pass
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=str(i), callback_data=f"reviewrate_{did}_{i}") for i in (1, 2)]])
+    await cb.message.answer("Сделка сорвана. Оценка (1–2):", reply_markup=kb); await safe_answer(cb)
+@dp.callback_query(F.data.startswith("dealdone_"))
+async def cb_dealdone(cb):
+    try: did = int(cb.data.split("_")[1])
+    except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM deals WHERE id=?", (did,)) as c: dl = await c.fetchone()
+        if not dl or cb.from_user.id not in (dl["buyer_id"], dl["seller_id"]) or dl["status"] != "AGREED": await safe_answer(cb, "Недоступно.", show_alert=True); return
+        other = dl["seller_id"] if cb.from_user.id == dl["buyer_id"] else dl["buyer_id"]
+        await db.execute("UPDATE deals SET status='PENDING_CONFIRM' WHERE id=?", (did,)); await db.commit()
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Подтверждаю", callback_data=f"dealconf_{did}")]])
+    try: await bot.send_message(other, "🤝 Вторая сторона отметила завершение. Подтвердите.", reply_markup=kb)
+    except Exception: pass
+    await safe_answer(cb, "Ждём подтверждения.", show_alert=True)
+@dp.callback_query(F.data.startswith("dealconf_"))
+async def cb_dealconf(cb):
+    try: did = int(cb.data.split("_")[1])
+    except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM deals WHERE id=?", (did,)) as c: dl = await c.fetchone()
+        if not dl or cb.from_user.id not in (dl["buyer_id"], dl["seller_id"]) or dl["status"] != "PENDING_CONFIRM": await safe_answer(cb, "Недоступно.", show_alert=True); return
+        await db.execute("UPDATE deals SET status='COMPLETED', completed_at=? WHERE id=?", (utc_now().isoformat(), did)); await db.commit()
+    for uid in (dl["buyer_id"], dl["seller_id"]):
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⭐️ Оставить отзыв", callback_data=f"review_{did}")]])
+        try: await bot.send_message(uid, "✅ Сделка завершена. Оставьте отзыв.", reply_markup=kb)
+        except Exception: pass
+    await safe_answer(cb, "Завершена.")
+@dp.callback_query(F.data.startswith("reviewrate_"))
+async def cb_reviewrate(cb, state):
+    p = cb.data.split("_")
+    if len(p) < 3: await safe_answer(cb, "Некорректно.", show_alert=True); return
+    await state.update_data(review_deal=int(p[1]), review_rating=int(p[2])); await state.set_state(ReviewEdit.waiting_text)
+    await cb.message.answer(f"Оценка {p[2]}. Текст отзыва (20–500 символов):"); await safe_answer(cb)
+@dp.callback_query(F.data.startswith("review_"))
+async def cb_review(cb, state):
+    try: did = int(cb.data.split("_")[1])
+    except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM deals WHERE id=?", (did,)) as c: dl = await c.fetchone()
+        async with db.execute("SELECT 1 FROM reviews WHERE deal_id=? AND author_id=?", (did, cb.from_user.id)) as c: ex = await c.fetchone()
+    if not dl or dl["status"] != "COMPLETED" or cb.from_user.id not in (dl["buyer_id"], dl["seller_id"]) or ex:
+        await safe_answer(cb, "Отзыв недоступен.", show_alert=True); return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=str(i), callback_data=f"reviewrate_{did}_{i}") for i in range(1, 6)]])
+    await cb.message.answer("Оценка (1–5):", reply_markup=kb); await safe_answer(cb)
+@dp.message(ReviewEdit.waiting_text, F.text)
+async def review_text(m, state):
+    d = await state.get_data(); did = d.get("review_deal"); rating = d.get("review_rating")
+    txt = (m.text or "").strip()
+    if not (20 <= len(txt) <= 500): await m.answer("Текст 20–500 символов."); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM deals WHERE id=?", (did,)) as c: dl = await c.fetchone()
+        ok = dl and ((dl["status"] == "COMPLETED" and m.from_user.id in (dl["buyer_id"], dl["seller_id"])) or
+                     (dl["status"] == "FAILED" and m.from_user.id == dl["buyer_id"]))
+        if not ok: await state.clear(); await m.answer("Недоступно."); return
+        if dl["status"] == "FAILED" and int(rating) > 2: await m.answer("Для сорванной сделки оценка 1–2."); return
+        target = dl["seller_id"] if m.from_user.id == dl["buyer_id"] else dl["buyer_id"]
+        await db.execute("INSERT OR IGNORE INTO reviews (deal_id, author_id, target_id, rating, text, status, created_at) VALUES (?,?,?,?,?,'PENDING',?)",
+                         (did, m.from_user.id, target, rating, txt, utc_now().isoformat())); await db.commit()
+        async with db.execute("SELECT id FROM reviews WHERE deal_id=? AND author_id=?", (did, m.from_user.id)) as c: rr = await c.fetchone()
+    await state.clear(); rid = rr[0] if rr else 0
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Одобрить", callback_data=f"rev_ok_{rid}"), InlineKeyboardButton(text="❌ Отклонить", callback_data=f"rev_no_{rid}")]])
+    try: await bot.send_message(ADMIN_ID, f"⭐️ Отзыв #{rid}\nОценка: {rating}\n{txt}", reply_markup=kb)
+    except Exception: pass
+    await m.answer("✅ Отзыв на модерации.")
+@dp.callback_query(F.data.startswith("rev_ok_"))
+async def cb_rev_ok(cb):
+    if cb.from_user.id != ADMIN_ID: await safe_answer(cb, "Нет доступа", show_alert=True); return
+    try: rid = int(cb.data.split("_")[2])
+    except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE reviews SET status='APPROVED' WHERE id=?", (rid,)); await db.commit()
+    await safe_answer(cb, "Одобрен.")
+@dp.callback_query(F.data.startswith("rev_no_"))
+async def cb_rev_no(cb):
+    if cb.from_user.id != ADMIN_ID: await safe_answer(cb, "Нет доступа", show_alert=True); return
+    try: rid = int(cb.data.split("_")[2])
+    except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE reviews SET status='REJECTED' WHERE id=?", (rid,)); await db.commit()
+    await safe_answer(cb, "Отклонён.")
+async def stats_range(start, end=None):
+    s = start.isoformat(); e = (end or utc_now()).isoformat()
+    async with aiosqlite.connect(DB_PATH) as db:
+        async def cnt(q, pr=()):
+            async with db.execute(q, pr) as c: return (await c.fetchone())[0]
+        nu = await cnt("SELECT COUNT(*) FROM users WHERE first_seen>=? AND first_seen<?", (s, e))
+        na = await cnt("SELECT COUNT(*) FROM listings WHERE created_at>=? AND created_at<?", (s, e))
+        ap = await cnt("SELECT COUNT(*) FROM listings WHERE created_at>=? AND created_at<? AND status='ACTIVE'", (s, e))
+        pc = await cnt("SELECT COUNT(*) FROM payments WHERE created_at>=? AND created_at<?", (s, e))
+        ss = await cnt("SELECT COALESCE(SUM(amount),0) FROM payments WHERE created_at>=? AND created_at<?", (s, e))
+        dl = await cnt("SELECT COUNT(*) FROM deals WHERE completed_at>=? AND completed_at<? AND status='COMPLETED'", (s, e))
+        rv = await cnt("SELECT COUNT(*) FROM reviews WHERE created_at>=? AND created_at<? AND status='APPROVED'", (s, e))
+    return nu, na, ap, pc, ss, dl, rv
+@dp.message(Command("day"))
+async def cmd_day(m):
+    if m.from_user.id != ADMIN_ID: return
+    nu, na, ap, pc, ss, dl, rv = await stats_range(_day_start())
+    await m.answer(f"📊 За сегодня\n👥 {nu}\n📦 {na} (✅{ap})\n💳 {pc} → {ss}⭐️\n🤝 {dl}\n⭐️ {rv}")
+@dp.message(Command("week"))
+async def cmd_week(m):
+    if m.from_user.id != ADMIN_ID: return
+    nu, na, ap, pc, ss, dl, rv = await stats_range(_week_start())
+    await m.answer(f"📊 За эту неделю\n👥 {nu}\n📦 {na} (✅{ap})\n💳 {pc} → {ss}⭐️\n🤝 {dl}\n⭐️ {rv}")
+async def weekly_report():
+    ws = _week_start(); prev = ws - timedelta(days=7)
+    nu, na, ap, pc, ss, dl, rv = await stats_range(prev, ws)
+    try: await bot.send_message(ADMIN_ID, f"📊 Итоги прошлой недели\n👥 {nu}\n📦 {na} (✅{ap})\n💳 {pc} → {ss}⭐️\n🤝 {dl}\n⭐️ {rv}")
+    except Exception as e: log("weekly:", e)
+@dp.message(Command("weekly"))
+async def cmd_weekly(m):
+    if m.from_user.id != ADMIN_ID: return
+    await weekly_report(); await m.answer("✅ Выше.")
+async def maybe_refill_staff():
+    ws = _week_start().isoformat()
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT value FROM news_settings WHERE key='staff_week'") as c: r = await c.fetchone()
+        if r and r[0] == ws: return
+        for uid in STAFF_IDS:
+            await db.execute("INSERT INTO users (user_id, first_seen, post_balance) VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET post_balance=?",
+                             (uid, utc_now().isoformat(), STAFF_WEEKLY_BALANCE, STAFF_WEEKLY_BALANCE))
+        await db.execute("INSERT OR REPLACE INTO news_settings (key, value) VALUES ('staff_week',?)", (ws,)); await db.commit()
+    log(f"👑 staf-баланс = {STAFF_WEEKLY_BALANCE}")
+@dp.message(Command("refill"))
+async def cmd_refill(m):
+    if m.from_user.id != ADMIN_ID: return
+    async with aiosqlite.connect(DB_PATH) as db:
+        for uid in STAFF_IDS:
+            await db.execute("INSERT INTO users (user_id, first_seen, post_balance) VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET post_balance=?",
+                             (uid, utc_now().isoformat(), STAFF_WEEKLY_BALANCE, STAFF_WEEKLY_BALANCE))
+        await db.commit()
+    await m.answer(f"👑 Баланс staf = {STAFF_WEEKLY_BALANCE}.")
+async def weekly_loop():
+    last = None
+    while True:
+        try:
+            now = datetime.now(timezone.utc)
+            await maybe_refill_staff()
+            if now.weekday() == 0 and now.hour == 9 and now.minute < 5:
+                td = now.strftime("%Y-%m-%d")
+                if last != td: await weekly_report(); last = td
+        except Exception as e: log("weekly_loop:", e)
+        await asyncio.sleep(60)
 # ============ ЧАСТЬ 6/6 ============
 @dp.message(~F.text, F.chat.type == ChatType.PRIVATE)
 async def handle_non_text(m, state):
@@ -3166,8 +3572,7 @@ async def webhook_guard(request, handler):
         cnt = (rec[0]+1) if rec and now-rec[1] < WEBHOOK_BAN_SECONDS else 1
         _webhook_bad[ip] = [cnt, now]
         if cnt == WEBHOOK_BAD_LIMIT:
-            log(f"webhook ban {ip}")
-            try: await bot.send_message(ADMIN_ID, f"🚨 Атака вебхук\nIP <code>{escape_html(ip)}</code>\n{cnt} ошибок")
+            try: await bot.send_message(ADMIN_ID, f"🚨 Атака вебхук\nIP <code>{escape_html(ip)}</code>")
             except Exception: pass
         raise web.HTTPUnauthorized(text="bad secret")
     if WEBHOOK_CHECK_IP:
@@ -3179,16 +3584,14 @@ async def webhook_guard(request, handler):
 async def on_startup(bot: Bot):
     restored = False
     if not os.path.exists(DB_PATH) or os.path.getsize(DB_PATH) < 1000:
-        log("БД нет — восстанавливаю из хранилища…"); restored = await restore_from_telegram(DB_PATH)
+        restored = await restore_from_telegram(DB_PATH)
         log("✅ Восстановлено" if restored else "⚠️ Чистая база")
-    await init_db(); await ensure_favorites_table(); await setup_bot_commands()
+    await init_db(); await ensure_favorites_table(); await avito_init_db(); await maybe_refill_staff(); await setup_bot_commands()
     os.makedirs(BACKUP_DIR, exist_ok=True)
     bu = _env("RENDER_EXTERNAL_URL")
     if bu:
         await bot.set_webhook(f"{bu}/webhook", secret_token=WEBHOOK_SECRET, drop_pending_updates=False); log(f"Webhook: {bu}/webhook")
-    for s, ch in SECTION_CHANNELS.items(): log(f"{s} → {', '.join(ch)}")
-    pok = os.path.exists(MAIN_MENU_PHOTO) or (MAIN_MENU_PHOTO != "logo.jpg" and len(MAIN_MENU_PHOTO) > 20)
-    log(f"Защита ✅ | PIN {'✅' if ADMIN_PIN else '❌'} | аудит {'✅' if AUDIT_CHAT_ID else '❌'} | шифр {'✅' if (BACKUP_PASSWORD and CRYPTO_OK) else '❌'} | хранилище {'✅' if BACKUP_CHAT_ID else '❌'} | фото {'✅' if pok else '❌'} | авито {'✅' if AVITO_ACCOUNT_ID else '❌'}")
+    log(f"Защита ✅ | PIN {'✅' if ADMIN_PIN else '❌'} | хранилище {'✅' if BACKUP_CHAT_ID else '❌'} | авито {'✅' if AVITO_ACCOUNT_ID else '❌'} | staf {len(STAFF_IDS)}")
     if restored:
         try:
             async with aiosqlite.connect(DB_PATH) as db:
@@ -3212,7 +3615,7 @@ async def main():
     dp.callback_query.middleware(AntiSpamMiddleware(cooldown=2.0))
     dp.startup.register(on_startup); setup_application(app, dp, bot=bot)
     tasks = [asyncio.create_task(c) for c in (expire_loop(), reserve_loop(), buttons_loop(), unpin_loop(),
-             backup_loop(), watchdog_loop(), news_loop(), daily_report_loop(), avito_loop())]
+             backup_loop(), watchdog_loop(), news_loop(), daily_report_loop(), weekly_loop(), avito_loop())]
     runner = web.AppRunner(app); await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", int(_env("PORT", "8080"))); await site.start()
     log(f"Порт {_env('PORT', '8080')}")
@@ -3225,3 +3628,4 @@ async def main():
         await runner.cleanup(); await bot.session.close()
 if __name__ == "__main__":
     asyncio.run(main())
+    
