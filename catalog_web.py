@@ -1,5 +1,5 @@
 # ============ catalog_web.py — веб-витрина JustTrade ============
-import os, json, html, time
+import os, io, json, html, time
 from datetime import datetime
 import aiohttp, aiosqlite
 from aiohttp import web
@@ -11,16 +11,10 @@ SEC_ICON = {k: i for k, _, i in SECTIONS}
 
 CSS = '''
 *,*::before,*::after{box-sizing:border-box}
-:root{
---ink:#0b0718;--ink2:#150e2e;--ink3:#1d1440;
---lime:#c8ff3c;--magenta:#ff2f87;--cyan:#35e0ff;--amber:#ffb43d;--violet:#8b5cf6;
---cream:#f7f2e8;--muted:#a89fc9;--line:rgba(200,255,60,.16);
---ok:#3ddc97;--warn:#ffb43d;--danger:#ff4d5e;--info:#35e0ff;
---surf:rgba(255,255,255,.045);--surf2:rgba(255,255,255,.075);
---nav:64px;--r:18px;
---f-d:"Unbounded","Manrope",system-ui,-apple-system,"Segoe UI",sans-serif;
---f-b:"Manrope",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
-}
+:root{--ink:#0b0718;--ink2:#150e2e;--ink3:#1d1440;--lime:#c8ff3c;--magenta:#ff2f87;--cyan:#35e0ff;--amber:#ffb43d;
+--violet:#8b5cf6;--cream:#f7f2e8;--muted:#a89fc9;--line:rgba(200,255,60,.16);--ok:#3ddc97;--warn:#ffb43d;--danger:#ff4d5e;
+--surf:rgba(255,255,255,.045);--surf2:rgba(255,255,255,.075);--nav:64px;--r:18px;
+--f-d:"Unbounded","Manrope",system-ui,-apple-system,"Segoe UI",sans-serif;--f-b:"Manrope",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 html{scroll-behavior:smooth}
 body{margin:0;background:var(--ink);color:var(--cream);font-family:var(--f-b);font-size:16px;line-height:1.55;overflow-x:hidden;-webkit-font-smoothing:antialiased}
 body.lock{overflow:hidden}
@@ -84,8 +78,7 @@ h1 em{font-style:normal;background:linear-gradient(96deg,var(--lime) 8%,var(--cy
 .marq b{color:var(--lime)}
 @keyframes mv{to{transform:translateX(-50%)}}
 .searchbig{display:flex;gap:10px;margin:24px 0 6px;flex-wrap:wrap}
-.searchbig .box{flex:1 1 340px;display:flex;align-items:center;gap:12px;padding:15px 20px;border-radius:99px;background:var(--surf2);
-border:1px solid rgba(255,255,255,.12);transition:.25s}
+.searchbig .box{flex:1 1 340px;display:flex;align-items:center;gap:12px;padding:15px 20px;border-radius:99px;background:var(--surf2);border:1px solid rgba(255,255,255,.12);transition:.25s}
 .searchbig .box:focus-within{border-color:var(--lime);box-shadow:0 0 0 4px rgba(200,255,60,.13)}
 .searchbig input{flex:1;background:none;border:0;outline:0;font-size:17px}
 .searchbig input::placeholder{color:#7d74a0}
@@ -95,6 +88,7 @@ background:var(--surf2);font-weight:700;cursor:pointer;transition:.2s;white-spac
 .btn.p{background:linear-gradient(92deg,var(--lime),var(--cyan));color:#100a22;border-color:transparent;font-weight:800;box-shadow:0 10px 28px rgba(200,255,60,.24)}
 .btn.m{background:linear-gradient(92deg,var(--magenta),var(--violet));color:#fff;border-color:transparent;font-weight:800}
 .btn.s{padding:9px 15px;font-size:13.5px}
+.btn.on{background:linear-gradient(92deg,var(--magenta),var(--amber));color:#fff;border-color:transparent}
 .filters{position:sticky;top:var(--nav);z-index:40;margin:18px 0 22px;padding:14px;border-radius:20px;
 background:rgba(21,14,46,.86);backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,.09);box-shadow:0 18px 44px rgba(0,0,0,.4)}
 .frow{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
@@ -115,8 +109,9 @@ background:rgba(21,14,46,.86);backdrop-filter:blur(14px);border:1px solid rgba(2
 .sw.on i::after{left:21px;background:#100a22}
 .views{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .view{display:inline-flex;align-items:center;gap:7px;padding:6px 8px 6px 13px;border-radius:99px;background:rgba(139,92,246,.18);border:1px solid rgba(139,92,246,.4);font-size:13px;font-weight:700}
-.view button{background:none;border:0;color:var(--muted);cursor:pointer;font-size:15px;line-height:1;padding:0 3px}
-.view button:hover{color:var(--danger)}
+.view button{background:none;border:0;color:inherit;cursor:pointer;font-size:13px;font-weight:700;padding:0}
+.view .del{color:var(--muted);font-size:15px;line-height:1;padding:0 3px}
+.view .del:hover{color:var(--danger)}
 .vform{display:none;gap:7px;align-items:center}
 .vform.show{display:flex}
 .vform input{padding:7px 12px;border-radius:99px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.16);outline:0;font-size:13px;width:150px}
@@ -162,8 +157,6 @@ background:rgba(11,7,24,.6);backdrop-filter:blur(8px);color:#fff;cursor:pointer;
 .empty .em{font-size:56px;margin-bottom:12px}
 .empty h3{font-family:var(--f-d);font-size:23px;margin:0 0 8px}
 .empty p{color:var(--muted);margin:0 0 20px}
-.sk{border-radius:var(--r);height:308px;background:linear-gradient(100deg,rgba(255,255,255,.05) 30%,rgba(255,255,255,.12) 50%,rgba(255,255,255,.05) 70%);background-size:220% 100%;animation:sh 1.25s infinite}
-@keyframes sh{to{background-position:-220% 0}}
 .how{margin:74px 0 30px;padding:38px;border-radius:26px;border:1px solid rgba(255,255,255,.09);
 background:linear-gradient(150deg,rgba(139,92,246,.16),rgba(53,224,255,.07) 55%,transparent)}
 .how h2{font-family:var(--f-d);font-size:clamp(24px,3.4vw,36px);margin:0 0 8px;letter-spacing:-.02em}
@@ -222,25 +215,15 @@ background:linear-gradient(135deg,var(--lime),var(--cyan));color:#100a22;font-si
 .totop:hover{transform:translateY(-4px)}
 .reveal{opacity:0;transform:translateY(22px)}
 .reveal.in{opacity:1;transform:none;transition:opacity .6s ease,transform .6s cubic-bezier(.2,.8,.3,1)}
-@media (max-width:900px){
- .lotwrap{grid-template-columns:1fr}
- .nav .cta span{display:none}
- .grid.list .ph{width:150px}
-}
+@media (max-width:900px){.lotwrap{grid-template-columns:1fr}.nav .cta span{display:none}.grid.list .ph{width:150px}}
 @media (max-width:620px){
- .hero{padding:38px 0 14px}
- .filters{padding:11px;border-radius:16px}
- .grid{grid-template-columns:repeat(auto-fill,minmax(158px,1fr));gap:12px}
- .cb{padding:11px 12px 12px}
- .cb h3{font-size:14px}
- .row{flex-direction:column}
- .grid.list .card{flex-direction:column}
- .grid.list .ph{width:100%;aspect-ratio:4/3}
- .dpanel{width:100%;top:auto;height:92vh;border-radius:22px 22px 0 0;border-left:0;border-top:1px solid rgba(255,255,255,.14);animation:up .32s cubic-bezier(.2,.85,.3,1)}
- @keyframes up{from{transform:translateY(60px);opacity:.5}}
- .how{padding:22px}
- .brand span{display:none}
-}
+.hero{padding:38px 0 14px}.filters{padding:11px;border-radius:16px}
+.grid{grid-template-columns:repeat(auto-fill,minmax(158px,1fr));gap:12px}
+.cb{padding:11px 12px 12px}.cb h3{font-size:14px}.row{flex-direction:column}
+.grid.list .card{flex-direction:column}.grid.list .ph{width:100%;aspect-ratio:4/3}
+.dpanel{width:100%;top:auto;height:92vh;border-radius:22px 22px 0 0;border-left:0;border-top:1px solid rgba(255,255,255,.14);animation:up .32s cubic-bezier(.2,.85,.3,1)}
+@keyframes up{from{transform:translateY(60px);opacity:.5}}
+.how{padding:22px}.brand span{display:none}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.reveal{opacity:1;transform:none}}
 '''
 
@@ -248,25 +231,26 @@ JS = '''
 (function(){
 "use strict";
 var P={};try{P=JSON.parse(document.getElementById("payload").textContent||"{}")}catch(e){P={}}
-var LOTS=P.lots||[],BOT=P.bot||"",MODE=P.mode||"catalog";
+var LOTS=P.lots||[],BOT=P.bot||"",MODE=P.mode||"catalog",BASESEC=P.section||"";
 var FK="jt_fav_v1",VK="jt_views_v1",UK="jt_ui_v1";
 function ls(k,d){try{var v=localStorage.getItem(k);return v?JSON.parse(v):d}catch(e){return d}}
 function sv(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}
 var fav=new Set(ls(FK,[])),views=ls(VK,[]),ui=ls(UK,{view:"grid"});
-var S={q:"",sec:P.section||"",city:"",min:"",max:"",sort:"new",fav:false,photo:false,view:ui.view||"grid"};
-var $=function(s){return document.querySelector(s)},$$=function(s){return Array.prototype.slice.call(document.querySelectorAll(s))};
+var S={q:"",sec:BASESEC,city:"",min:"",max:"",sort:"new",fav:false,photo:false,view:ui.view||"grid"};
+function $(s){return document.querySelector(s)}
+function $$(s){return Array.prototype.slice.call(document.querySelectorAll(s))}
 function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
 function money(n){return (Number(n)||0).toLocaleString("ru-RU")+" \\u20bd"}
 function dt(s){if(!s)return"";var d=new Date(s);return isNaN(d)?"":("0"+d.getDate()).slice(-2)+"."+("0"+(d.getMonth()+1)).slice(-2)}
 function tgUrl(l){return l.channel&&l.mid?"https://t.me/"+String(l.channel).replace(/^@/,"")+"/"+l.mid:(BOT?"https://t.me/"+BOT:"https://t.me")}
-function botUrl(){return BOT?"https://t.me/"+BOT:"https://t.me"}
-var tT;function toast(msg,undo){var t=$("#toast");if(!t)return;t.innerHTML="<span>"+esc(msg)+"</span>";
+var tT;
+function toast(msg,undo){var t=$("#toast");if(!t)return;t.innerHTML="<span>"+esc(msg)+"</span>";
  if(undo){var b=document.createElement("button");b.textContent="Отменить";b.onclick=function(){undo();t.classList.remove("show")};t.appendChild(b)}
  t.classList.add("show");clearTimeout(tT);tT=setTimeout(function(){t.classList.remove("show")},undo?5200:2600)}
 function card(l){
  var sec=l.sec||"electronics",img=l.photos&&l.photos[0];
  var ph=img?'<img loading="lazy" src="/photo/'+encodeURIComponent(img)+'" alt="'+esc(l.model)+'" onerror="this.parentNode.classList.add(\\'noimg\\');this.remove()">':'';
- var badges="";if(l.promo)badges+='<span class="badge top">\\ud83d\\udd25 ТОП</span>';else if(l.status==="RESERVED")badges+='<span class="badge res">\\ud83d\\udd12 Резерв</span>';
+ var badges="";if(l.promo)badges='<span class="badge top">\\ud83d\\udd25 ТОП</span>';else if(l.status==="RESERVED")badges='<span class="badge res">\\ud83d\\udd12 Резерв</span>';
  return '<article class="card reveal" data-id="'+l.id+'"><div class="ph'+(img?"":" noimg")+'">'+ph+
  '<span class="ph-fallback">'+(l.icon||"\\ud83d\\udce6")+'</span>'+
  '<button class="fav'+(fav.has(l.id)?" on":"")+'" data-fav="'+l.id+'" aria-label="В избранное">\\u2665</button>'+
@@ -298,20 +282,13 @@ function filtered(){
 }
 function syncURL(){
  if(MODE!=="catalog")return;var p=new URLSearchParams();
- if(S.q)p.set("q",S.q);if(S.sec)p.set("sec",S.sec);if(S.city)p.set("city",S.city);
- if(S.min!=="")p.set("min",S.min);if(S.max!=="")p.set("max",S.max);if(S.sort!=="new")p.set("sort",S.sort);
- var u=location.pathname+(p.toString()?"?"+p:"");history.replaceState(null,"",u);
-}
-function render(){
- var g=$("#grid");if(!g)return;var r=filtered();
- g.className="grid"+(S.view==="list"?" list":"");
- g.innerHTML=r.map(card).join("");
- $("#count").textContent=r.length;
- $("#empty").classList.toggle("show",r.length===0);
- var w=$("#word");if(w)w.textContent=r.length===1?"объявление":(r.length>1&&r.length<5?"объявления":"объявлений");
- $$(".chip[data-sec]").forEach(function(c){c.classList.toggle("on",(c.dataset.sec||"")===S.sec)});
- var fc=$("#favcount");if(fc)fc.textContent=fav.size;
- observe();syncURL();
+ if(S.q)p.set("q",S.q);
+ if(S.sec&&S.sec!==BASESEC)p.set("sec",S.sec);
+ if(S.city)p.set("city",S.city);
+ if(S.min!=="")p.set("min",S.min);
+ if(S.max!=="")p.set("max",S.max);
+ if(S.sort!=="new")p.set("sort",S.sort);
+ history.replaceState(null,"",location.pathname+(p.toString()?"?"+p:""));
 }
 var io;
 function observe(){
@@ -319,6 +296,18 @@ function observe(){
  if(!io)io=new IntersectionObserver(function(en){en.forEach(function(e){if(e.isIntersecting){e.target.classList.add("in");io.unobserve(e.target)}})},{rootMargin:"0px 0px -40px 0px"});
  $$(".reveal:not(.in)").forEach(function(e){io.observe(e)});
 }
+function render(){
+ var g=$("#grid");if(!g)return;var r=filtered();
+ g.className="grid"+(S.view==="list"?" list":"");
+ g.innerHTML=r.map(card).join("");
+ $("#count").textContent=r.length;
+ $("#empty").classList.toggle("show",r.length===0);
+ var w=$("#word");if(w)w.textContent=(r.length%10===1&&r.length%100!==11)?"объявление":([2,3,4].indexOf(r.length%10)>=0&&[12,13,14].indexOf(r.length%100)<0)?"объявления":"объявлений";
+ $$(".chip[data-sec]").forEach(function(c){c.classList.toggle("on",(c.dataset.sec||"")===S.sec)});
+ var fc=$("#favcount");if(fc)fc.textContent=fav.size;
+ observe();syncURL();
+}
+function paintDrawerFav(){var b=$("#dfav");if(b&&cur)b.classList.toggle("on",fav.has(cur.id))}
 function toggleFav(id){
  var was=fav.has(id);
  if(was){fav.delete(id);toast("Убрано из избранного",function(){fav.add(id);sv(FK,Array.from(fav));render();paintDrawerFav();toast("Возвращено в избранное")})}
@@ -326,11 +315,10 @@ function toggleFav(id){
  sv(FK,Array.from(fav));render();paintDrawerFav();
 }
 var cur=null;
-function paintDrawerFav(){var b=$("#dfav");if(b&&cur)b.classList.toggle("on",fav.has(cur.id))}
 function openLot(id){
- var l=LOTS.filter(function(x){return x.id===id})[0];if(!l)return;cur=l;
- var d=$("#drawer"),p=$("#dpanel");
- var imgs=(l.photos||[]);
+ var l=null;for(var i=0;i<LOTS.length;i++){if(LOTS[i].id===id){l=LOTS[i];break}}
+ if(!l)return;cur=l;
+ var d=$("#drawer"),p=$("#dpanel"),imgs=l.photos||[];
  var gal=imgs.length?'<img id="dmain" src="/photo/'+encodeURIComponent(imgs[0])+'" alt="'+esc(l.model)+'" onerror="this.style.display=\\'none\\'">':'<span style="font-size:60px;opacity:.5">'+(l.icon||"\\ud83d\\udce6")+'</span>';
  var th=imgs.length>1?'<div class="dthumbs">'+imgs.map(function(f,i){return '<img class="'+(i?"":"on")+'" data-th="'+encodeURIComponent(f)+'" src="/photo/'+encodeURIComponent(f)+'" alt="">'}).join("")+'</div>':"";
  p.innerHTML='<button class="dclose" id="dclose" aria-label="Закрыть">\\u2715</button>'+
@@ -365,13 +353,14 @@ function share(l){
 }
 function renderViews(){
  var w=$("#views");if(!w)return;
- w.innerHTML=views.map(function(v,i){return '<span class="view"><button data-vload="'+i+'" style="color:inherit;text-decoration:none">'+esc(v.name)+'</button><button data-vdel="'+i+'" aria-label="Удалить">\\u00d7</button></span>'}).join("")+
+ w.innerHTML=views.map(function(v,i){return '<span class="view"><button data-vload="'+i+'">'+esc(v.name)+'</button><button class="del" data-vdel="'+i+'" aria-label="Удалить">\\u00d7</button></span>'}).join("")+
  '<button class="chip" id="vadd">+ Сохранить вид</button>'+
  '<span class="vform" id="vform"><input id="vname" placeholder="Название вида" maxlength="24"><button class="btn s p" id="vsave">OK</button></span>';
  $("#vadd").onclick=function(){$("#vform").classList.add("show");$("#vname").focus()};
  $("#vsave").onclick=function(){
   var n=($("#vname").value||"").trim();if(!n){toast("Введите название");return}
   views.push({name:n,s:JSON.parse(JSON.stringify(S))});sv(VK,views);renderViews();toast("Вид сохранён \\ud83d\\udcbe")};
+ $("#vname").onkeydown=function(e){if(e.key==="Enter")$("#vsave").click()};
  $$("[data-vload]").forEach(function(b){b.onclick=function(){
   var v=views[+b.dataset.vload];if(!v)return;S=Object.assign(S,v.s);applyToUI();render();toast("Вид «"+v.name+"» применён")}});
  $$("[data-vdel]").forEach(function(b){b.onclick=function(){
@@ -390,7 +379,7 @@ function applyToUI(){
 }
 function initCatalog(){
  var qs=new URLSearchParams(location.search);
- S.q=qs.get("q")||"";S.sec=qs.get("sec")||S.sec||"";S.city=qs.get("city")||"";
+ S.q=qs.get("q")||"";S.sec=qs.get("sec")||BASESEC||"";S.city=qs.get("city")||"";
  S.min=qs.get("min")||"";S.max=qs.get("max")||"";S.sort=qs.get("sort")||"new";
  var cities={};LOTS.forEach(function(l){if(l.city)cities[l.city]=1});
  var cs=Object.keys(cities).sort(function(a,b){return a.localeCompare(b,"ru")});
@@ -405,12 +394,12 @@ function initCatalog(){
  var sf=$("#swfav");if(sf)sf.onclick=function(){S.fav=!S.fav;sf.classList.toggle("on",S.fav);render()};
  var sp=$("#swphoto");if(sp)sp.onclick=function(){S.photo=!S.photo;sp.classList.toggle("on",S.photo);render()};
  $$(".chip[data-view]").forEach(function(b){b.onclick=function(){S.view=b.dataset.view;ui.view=S.view;sv(UK,ui);applyToUI();render()}});
- var rs=$("#reset");if(rs)rs.onclick=function(){S={q:"",sec:"",city:"",min:"",max:"",sort:"new",fav:false,photo:false,view:S.view};applyToUI();render();toast("Фильтры сброшены")};
+ var rs=$("#reset");if(rs)rs.onclick=function(){S={q:"",sec:BASESEC,city:"",min:"",max:"",sort:"new",fav:false,photo:false,view:S.view};applyToUI();render();toast("Фильтры сброшены")};
  var ex=$("#export");if(ex)ex.onclick=function(){
   var r=filtered(),rows=[["ID","Название","Цена","Город","Раздел","Категория","Ссылка"]].concat(r.map(function(l){
    return [l.id,l.model,l.price,l.city,l.secname,l.cat,location.origin+"/lot/"+l.id]}));
   var csv="\\ufeff"+rows.map(function(x){return x.map(function(c){return '"'+String(c).replace(/"/g,'""')+'"'}).join(";")}).join("\\n");
-  var a=document.createElement("a");a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));a.download="justtrade.csv";a.click();
+  var a=document.createElement("a");a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8"}));a.download="justtrade.csv";a.click();
   setTimeout(function(){URL.revokeObjectURL(a.href)},2000);toast("Экспортировано: "+r.length)};
  renderViews();render();
  document.addEventListener("click",function(e){
@@ -430,6 +419,11 @@ function initLot(){
   fb.onclick=function(){var was=fav.has(l.id);if(was)fav.delete(l.id);else fav.add(l.id);sv(FK,Array.from(fav));
    fb.classList.toggle("on",fav.has(l.id));toast(was?"Убрано из избранного":"Добавлено в избранное \\u2b50")}}
  var sh=$("#lshare");if(sh)sh.onclick=function(){share(l)};
+ document.addEventListener("click",function(e){
+  var f=e.target.closest("[data-fav]");if(f){e.preventDefault();e.stopPropagation();toggleFav(+f.dataset.fav);return}
+  var o=e.target.closest("[data-open]");if(o){e.preventDefault();location.href="/lot/"+o.dataset.open;return}
+  var c=e.target.closest(".card");if(c&&!e.target.closest("a")){location.href="/lot/"+c.dataset.id}
+ });
 }
 document.addEventListener("keydown",function(e){
  if(e.key==="Escape")closeLot();
@@ -464,6 +458,7 @@ PAGE = """<!doctype html><html lang="ru"><head>
 <meta property="og:title" content="%%TITLE%%"><meta property="og:description" content="%%DESC%%">
 <meta property="og:url" content="%%CANON%%"><meta property="og:image" content="%%OG%%">
 <meta name="twitter:card" content="summary_large_image"><meta name="theme-color" content="#0b0718">
+%%VERIFY%%
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@400;600;800&family=Manrope:wght@400;500;700;800&display=swap" rel="stylesheet">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0718'/%3E%3Ctext x='16' y='23' font-size='19' text-anchor='middle'%3E%F0%9F%9B%8D%3C/text%3E%3C/svg%3E">
@@ -482,7 +477,7 @@ PAGE = """<!doctype html><html lang="ru"><head>
 <div><h5>Разделы</h5><a href="/c/electronics">📱 Электроника</a><a href="/c/clothes">👕 Одежда</a><a href="/c/art">🎨 Искусство</a><a href="/#how">Как разместить</a></div>
 <div><h5>Каналы</h5><a href="https://t.me/JustTechnic" target="_blank" rel="noopener">@JustTechnic</a><a href="https://t.me/JstBranded" target="_blank" rel="noopener">@JstBranded</a><a href="https://t.me/JustArtsell" target="_blank" rel="noopener">@JustArtsell</a><a href="https://t.me/JustNovelty" target="_blank" rel="noopener">@JustNovelty</a></div>
 <div><h5>Сервис</h5><a href="%%BOTURL%%" target="_blank" rel="noopener">Разместить объявление</a><a href="/sitemap.xml">Карта сайта</a><a href="/robots.txt">robots.txt</a><a href="/health">Статус</a></div>
-</div><p class="fnote">© <span id="year">2026</span> JustTrade. Объявления размещают пользователи; сервис не участвует в сделках и оплате.联系 через Telegram. Данные витрины обновляются автоматически при публикации в каналах.</p></div></footer>
+</div><p class="fnote">© <span id="year">2026</span> JustTrade. Объявления размещают пользователи; сервис не участвует в сделках и оплате. Связь — через Telegram. Витрина обновляется автоматически при публикации в каналах.</p></div></footer>
 <div class="drawer" id="drawer"><div class="dback" id="dback"></div><aside class="dpanel" id="dpanel" role="dialog" aria-modal="true"></aside></div>
 <div class="toast" id="toast" role="status"></div><button class="totop" id="totop" aria-label="Наверх">↑</button>
 <script id="payload" type="application/json">%%DATA%%</script>
@@ -515,6 +510,43 @@ def _tg(l):
     return l.get("boturl") or "https://t.me"
 
 
+def _base(request):
+    env = (os.getenv("SITE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
+    return env or str(request.url.origin())
+
+
+def _verify():
+    out = []
+    y = (os.getenv("YANDEX_VERIFICATION") or "").strip()
+    g = (os.getenv("GOOGLE_VERIFICATION") or "").strip()
+    if y:
+        out.append(f'<meta name="yandex-verification" content="{_e(y)}">')
+    if g:
+        out.append(f'<meta name="google-site-verification" content="{_e(g)}">')
+    return "".join(out)
+
+
+def _static_text(body):
+    async def h(request):
+        return web.Response(text=body, content_type="text/plain", charset="utf-8")
+    return h
+
+
+async def indexnow_ping(urls):
+    key = (os.getenv("INDEXNOW_KEY") or "").strip()
+    base = (os.getenv("SITE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
+    if not key or not base or not urls:
+        return
+    payload = {"host": base.split("://")[-1], "key": key,
+               "keyLocation": f"{base}/{key}.txt", "urlList": urls[:100]}
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
+            async with s.post("https://yandex.com/indexnow", json=payload) as r:
+                await r.text()
+    except Exception:
+        pass
+
+
 async def _ratings(app):
     try:
         async with aiosqlite.connect(app["jt_db"]) as db:
@@ -524,25 +556,14 @@ async def _ratings(app):
         return {}
 
 
-async def _lots(app, limit=500):
-    async with aiosqlite.connect(app["jt_db"]) as db:
-        db.row_factory = aiosqlite.Row
-        async with db.execute(
-            "SELECT id,user_id,section,category,subcategory,model,price,city,delivery,description,photos,"
-            "created_at,channel,message_id,is_promoted,status FROM listings "
-            "WHERE status IN ('ACTIVE','RESERVED') ORDER BY is_promoted DESC, id DESC LIMIT ?", (limit,)) as c:
-            rows = await c.fetchall()
-    rt = await _ratings(app)
-    out = []
-    for r in rows:
-        sec = RU_SEC.get(r["section"] or "Электроника", "electronics")
-        try:
-            price = int(str(r["price"] or "0").replace(" ", "").replace(",", ""))
-        except Exception:
-            price = 0
-        avg, cnt = rt.get(r["user_id"], (0.0, 0))
-        out.append({
-            "id": r["id"], "model": (r["model"] or "Без названия").strip(),
+def _row_to_lot(r, rt):
+    sec = RU_SEC.get(r["section"] or "Электроника", "electronics")
+    try:
+        price = int(str(r["price"] or "0").replace(" ", "").replace(",", ""))
+    except Exception:
+        price = 0
+    avg, cnt = rt.get(r["user_id"], (0.0, 0))
+    return {"id": r["id"], "model": (r["model"] or "Без названия").strip(),
             "desc": (r["description"] or "").strip(), "price": price,
             "city": (r["city"] or "").strip(), "sec": sec, "secname": SEC_RU[sec],
             "icon": SEC_ICON[sec], "cat": r["category"] or "", "sub": r["subcategory"] or "",
@@ -550,14 +571,30 @@ async def _lots(app, limit=500):
             "photos": [p for p in (r["photos"] or "").split(",") if p][:10],
             "channel": r["channel"] or "", "mid": r["message_id"] or 0,
             "promo": bool(r["is_promoted"]), "status": r["status"],
-            "rating": avg if cnt else 0, "rcount": cnt,
-        })
-    return out
+            "rating": avg if cnt else 0, "rcount": cnt}
 
 
-def _base(request):
-    env = (os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
-    return env or str(request.url.origin())
+_SQL = ("SELECT id,user_id,section,category,subcategory,model,price,city,delivery,description,photos,"
+        "created_at,channel,message_id,is_promoted,status FROM listings ")
+
+
+async def _lots(app, limit=500):
+    async with aiosqlite.connect(app["jt_db"]) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(_SQL + "WHERE status IN ('ACTIVE','RESERVED') ORDER BY is_promoted DESC, id DESC LIMIT ?", (limit,)) as c:
+            rows = await c.fetchall()
+    rt = await _ratings(app)
+    return [_row_to_lot(r, rt) for r in rows]
+
+
+async def _lot_by_id(app, lid):
+    async with aiosqlite.connect(app["jt_db"]) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(_SQL + "WHERE id=? AND status IN ('ACTIVE','RESERVED')", (lid,)) as c:
+            r = await c.fetchone()
+    if not r:
+        return None
+    return _row_to_lot(r, await _ratings(app))
 
 
 async def _boturl(app):
@@ -573,11 +610,7 @@ async def _boturl(app):
 
 def _nav(active):
     items = [("/", "Витрина", "")] + [(f"/c/{k}", f"{i} {n}", k) for k, n, i in SECTIONS] + [("/#how", "Как разместить", "how")]
-    out = []
-    for href, label, key in items:
-        cls = ' class="act"' if key == active else ""
-        out.append(f'<a href="{href}"{cls}>{_e(label)}</a>')
-    return "".join(out)
+    return "".join(f'<a href="{h}"{" class=\"act\"" if k == active else ""}>{_e(l)}</a>' for h, l, k in items)
 
 
 def _card_html(l):
@@ -600,7 +633,7 @@ def _card_html(l):
 
 def _page(title, desc, canon, og, body, data, ld, nav_active, boturl):
     payload = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
-    return (PAGE.replace("%%TITLE%%", _e(title)).replace("%%DESC%%", _e(desc))
+    return (PAGE.replace("%%VERIFY%%", _verify()).replace("%%TITLE%%", _e(title)).replace("%%DESC%%", _e(desc))
             .replace("%%CANON%%", _e(canon)).replace("%%OG%%", _e(og))
             .replace("%%NAV%%", _nav(nav_active)).replace("%%BOTURL%%", _e(boturl))
             .replace("%%BODY%%", body).replace("%%CSS%%", CSS).replace("%%JS%%", JS)
@@ -617,7 +650,7 @@ def _catalog_body(lots, cities, sec_key, boturl):
             if not sec_key else
             f"Актуальные объявления раздела «{SEC_RU[sec_key]}». Все лоты прошли модерацию и проверку на дубли. "
             f"Связь с продавцом — прямо в Telegram.")
-    cards = "".join(_card_html(l) for l in shown[:120]) or ""
+    cards = "".join(_card_html(l) for l in shown[:120])
     marq = "".join(f'<span>{i} <b>{n}</b></span>' for _, n, i in SECTIONS) * 2
     return f"""
 <section class="hero"><div class="wrap">
@@ -691,14 +724,12 @@ async def catalog(request):
             if sec else
             f"{len(lots)} живых объявлений в {len(cities)} городах. Поиск, фильтры по цене, избранное. Размещение бесплатно.")
     og = (base + "/photo/" + shown[0]["photos"][0]) if shown and shown[0]["photos"] else base + "/catalog-og.png"
-    ld = {"@context": "https://schema.org", "@type": "ItemList",
-          "name": title, "numberOfItems": len(shown),
-          "itemListElement": [{"@type": "ListItem", "position": i + 1,
-                               "url": base + "/lot/" + str(l["id"]), "name": l["model"]}
+    ld = {"@context": "https://schema.org", "@type": "ItemList", "name": title, "numberOfItems": len(shown),
+          "itemListElement": [{"@type": "ListItem", "position": i + 1, "url": base + "/lot/" + str(l["id"]), "name": l["model"]}
                               for i, l in enumerate(shown[:40])]}
     data = {"mode": "catalog", "lots": shown, "bot": app.get("jt_botname", ""), "section": sec}
-    body = _catalog_body(lots, cities, sec, boturl)
-    return web.Response(text=_page(title, desc, canon, og, body, data, ld, sec, boturl),
+    return web.Response(text=_page(title, desc, canon, og, _catalog_body(lots, cities, sec, boturl),
+                                   data, ld, sec, boturl),
                         content_type="text/html", charset="utf-8",
                         headers={"Cache-Control": "public, max-age=120"})
 
@@ -709,15 +740,14 @@ async def lot_page(request):
         lid = int(request.match_info["lid"])
     except (KeyError, ValueError):
         raise web.HTTPFound("/")
-    lots = await _lots(app, 1200)
-    l = next((x for x in lots if x["id"] == lid), None)
     base, boturl = _base(request), await _boturl(app)
+    l = await _lot_by_id(app, lid)
     if not l:
         body = ('<div class="wrap" style="padding:90px 0"><h1>Объявление недоступно</h1>'
                 '<p class="lead">Лот продан, снят с публикации или ещё не прошёл модерацию.</p>'
                 '<a class="btn p" href="/">← Ко всем объявлениям</a></div>')
         return web.Response(text=_page("Объявление недоступно — JustTrade", "Лот продан или снят с публикации.",
-                                       base + "/lot/" + str(lid), base, body,
+                                       base + "/lot/" + str(lid), base + "/catalog-og.png", body,
                                        {"mode": "lot", "lot": None, "bot": app.get("jt_botname", "")},
                                        {"@context": "https://schema.org", "@type": "WebPage", "name": "Недоступно"},
                                        "", boturl), content_type="text/html", charset="utf-8", status=404)
@@ -728,7 +758,7 @@ async def lot_page(request):
     thumbs = ('<div class="thumbs">' + "".join(
         f'<img class="{"" if i else "on"}" data-th="{_e(f)}" src="/photo/{_e(f)}" alt="">'
         for i, f in enumerate(imgs)) + "</div>") if len(imgs) > 1 else ""
-    rel = [x for x in lots if x["sec"] == l["sec"] and x["id"] != l["id"]][:4]
+    rel = [x for x in await _lots(app, 200) if x["sec"] == l["sec"] and x["id"] != l["id"]][:4]
     relhtml = "".join(_card_html(x) for x in rel)
     rating = (f'<div><span>Рейтинг продавца</span>⭐ {l["rating"]} ({l["rcount"]})</div>' if l["rating"] else "")
     resb = ' <span class="badge res" style="position:static;display:inline-block">🔒 Резерв</span>' if l["status"] == "RESERVED" else ""
@@ -752,20 +782,18 @@ JustTrade проверяет объявления на дубли и спам, �
 <a class="btn s" href="/c/{l["sec"]}">← Ещё в разделе «{_e(l["secname"])}»</a>
 </div></div>
 <div class="rel"><h2>Похожие объявления</h2><div class="grid">{relhtml}</div></div></div>"""
-    ld = {"@context": "https://schema.org", "@type": "Product",
-          "name": l["model"], "description": (l["desc"] or l["model"])[:400],
+    ld = {"@context": "https://schema.org", "@type": "Product", "name": l["model"],
+          "description": (l["desc"] or l["model"])[:400],
           "image": [base + "/photo/" + f for f in imgs[:5]],
           "category": l["cat"] or l["secname"],
           "offers": {"@type": "Offer", "price": l["price"], "priceCurrency": "RUB",
                      "availability": "https://schema.org/InStock" if l["status"] == "ACTIVE" else "https://schema.org/LimitedAvailability",
-                     "url": base + "/lot/" + str(l["id"]),
-                     "areaServed": l["city"] or "Россия"}}
-    og = base + "/photo/" + imgs[0] if imgs else base
+                     "url": base + "/lot/" + str(l["id"]), "areaServed": l["city"] or "Россия"}}
+    og = base + "/photo/" + imgs[0] if imgs else base + "/catalog-og.png"
     desc = f'{l["model"]} — {_money(l["price"])}{", " + l["city"] if l["city"] else ""}. {(l["desc"] or "")[:120]}'
     return web.Response(text=_page(f'{l["model"]} — {_money(l["price"])} | JustTrade', desc,
                                    base + "/lot/" + str(l["id"]), og, body,
-                                   {"mode": "lot", "lot": l, "bot": app.get("jt_botname", "")},
-                                   ld, l["sec"], boturl),
+                                   {"mode": "lot", "lot": l, "bot": app.get("jt_botname", "")}, ld, l["sec"], boturl),
                         content_type="text/html", charset="utf-8",
                         headers={"Cache-Control": "public, max-age=180"})
 
@@ -804,18 +832,16 @@ async def api_lots(request):
 
 
 async def sitemap(request):
-    app = request.app
     base = _base(request)
-    lots = await _lots(app, 4000)
-    urls = [(base + "/", "daily", "1.0")] + [(base + "/c/" + k, "daily", "0.8") for k, _, _ in SECTIONS]
+    lots = await _lots(request.app, 4000)
+    urls = [(base + "/", "daily", "1.0", "")] + [(base + "/c/" + k, "daily", "0.8", "") for k, _, _ in SECTIONS]
     for l in lots:
-        lm = (l["created"] or "")[:10]
-        urls.append((base + "/lot/" + str(l["id"]), "weekly", "0.7", lm))
+        urls.append((base + "/lot/" + str(l["id"]), "weekly", "0.7", (l["created"] or "")[:10]))
     parts = ['<?xml version="1.0" encoding="UTF-8"?>',
              '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">']
     for u in urls:
         parts.append("<url><loc>" + html.escape(u[0]) + "</loc>"
-                     + (f"<lastmod>{u[3]}</lastmod>" if len(u) > 3 and u[3] else "")
+                     + (f"<lastmod>{u[3]}</lastmod>" if u[3] else "")
                      + f"<changefreq>{u[1]}</changefreq><priority>{u[2]}</priority></url>")
     parts.append("</urlset>")
     return web.Response(text="".join(parts), content_type="application/xml", charset="utf-8",
@@ -826,20 +852,63 @@ async def robots(request):
     base = _base(request)
     txt = ("User-agent: *\nAllow: /\nDisallow: /webhook\nDisallow: /avito_oauth\n"
            "Disallow: /api/\nDisallow: /health\n\n"
-           f"Sitemap: {base}/sitemap.xml\nHost: {base.split('://')[-1]}\n")
+           f"Sitemap: {base}/sitemap.xml\n")
     return web.Response(text=txt, content_type="text/plain", charset="utf-8")
 
 
+def _og_png():
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception:
+        return None
+    im = Image.new("RGB", (1200, 630), (11, 7, 24))
+    d = ImageDraw.Draw(im)
+    for y in range(630):
+        t = y / 629.0
+        d.line([(0, y), (1200, y)], fill=(int(11 + 31 * t), int(7 + 14 * t), int(24 + 56 * t)))
+    ov = Image.new("RGBA", (1200, 630), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+    od.ellipse((820, -110, 1260, 330), fill=(255, 47, 135, 95))
+    od.ellipse((-90, 360, 400, 850), fill=(53, 224, 255, 80))
+    od.ellipse((420, 430, 900, 910), fill=(200, 255, 60, 45))
+    im = Image.alpha_composite(im.convert("RGBA"), ov).convert("RGB")
+    d = ImageDraw.Draw(im)
+
+    def font(sz):
+        for p in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                  "/Library/Fonts/Arial Bold.ttf", "C:/Windows/Fonts/arialbd.ttf"):
+            try:
+                return ImageFont.truetype(p, sz)
+            except Exception:
+                continue
+        try:
+            return ImageFont.load_default(size=sz)
+        except Exception:
+            return ImageFont.load_default()
+    d.text((80, 200), "JUSTTRADE", font=font(96), fill=(200, 255, 60))
+    d.text((80, 330), "Барахолка в Telegram", font=font(46), fill=(247, 242, 232))
+    d.text((80, 405), "Техника · Одежда · Искусство", font=font(32), fill=(168, 159, 201))
+    d.text((80, 500), "Модерация · Антидубль · Отзывы продавцов", font=font(26), fill=(53, 224, 255))
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    return buf.getvalue()
+
+
 async def og_image(request):
+    app = request.app
+    if not app.get("jt_og"):
+        app["jt_og"] = _og_png()
+    data = app.get("jt_og")
+    if data:
+        return web.Response(body=data, content_type="image/png",
+                            headers={"Cache-Control": "public, max-age=86400"})
     svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630">'
-           '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
-           '<stop offset="0" stop-color="#0b0718"/><stop offset="1" stop-color="#2a1550"/></linearGradient></defs>'
-           '<rect width="1200" height="630" fill="url(#g)"/>'
+           '<rect width="1200" height="630" fill="#0b0718"/>'
            '<circle cx="980" cy="120" r="200" fill="#ff2f87" opacity=".35"/>'
            '<circle cx="180" cy="540" r="220" fill="#35e0ff" opacity=".28"/>'
            '<text x="80" y="270" font-family="sans-serif" font-size="92" font-weight="800" fill="#c8ff3c">JUSTTRADE</text>'
-           '<text x="80" y="350" font-family="sans-serif" font-size="44" fill="#f7f2e8">Барахолка в Telegram</text>'
-           '<text x="80" y="420" font-family="sans-serif" font-size="32" fill="#a89fc9">Техника · Одежда · Искусство</text></svg>')
+           '<text x="80" y="350" font-family="sans-serif" font-size="44" fill="#f7f2e8">Baraholka v Telegram</text></svg>')
     return web.Response(text=svg, content_type="image/svg+xml",
                         headers={"Cache-Control": "public, max-age=86400"})
 
@@ -857,3 +926,12 @@ def setup_catalog(app, db_path, bot):
     app.router.add_get("/sitemap.xml", sitemap)
     app.router.add_get("/robots.txt", robots)
     app.router.add_get("/catalog-og.png", og_image)
+    for n_env, b_env in (("YANDEX_FILE_NAME", "YANDEX_FILE_BODY"),
+                         ("GOOGLE_FILE_NAME", "GOOGLE_FILE_BODY")):
+        n = (os.getenv(n_env) or "").strip().lstrip("/")
+        b = (os.getenv(b_env) or "").strip()
+        if n and b:
+            app.router.add_get("/" + n, _static_text(b))
+    key = (os.getenv("INDEXNOW_KEY") or "").strip()
+    if key:
+        app.router.add_get(f"/{key}.txt", _static_text(key))
