@@ -25,6 +25,7 @@ from aiogram.types import (BotCommand, BotCommandScopeChat, BotCommandScopeDefau
     InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, KeyboardButton,
     LabeledPrice, Message, PreCheckoutQuery, ReplyKeyboardMarkup, ReplyKeyboardRemove)
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+from catalog_web import setup_catalog
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     CRYPTO_OK = True
@@ -3684,7 +3685,8 @@ async def health_check(request): return web.json_response({"status": "ok"})
 async def main():
     await init_db()
     app = web.Application(client_max_size=1024*1024, middlewares=[webhook_guard])
-    app.router.add_get("/", health_check)
+    app.router.add_get("/health", health_check)
+    setup_catalog(app, DB_PATH, bot)
     app.router.add_get("/avito_oauth", avito_oauth_handler)
     SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET).register(app, path="/webhook")
     dp.message.outer_middleware(AdminErrorMiddleware()); dp.callback_query.outer_middleware(AdminErrorMiddleware())
