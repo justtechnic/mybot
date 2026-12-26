@@ -1,5 +1,5 @@
 # ============ catalog_web.py — веб-витрина JustTrade ============
-import os, io, json, html, time
+import os, io, json, html, time, re
 from datetime import datetime
 import aiohttp, aiosqlite
 from aiohttp import web
