@@ -26,6 +26,7 @@ from aiogram.types import (BotCommand, BotCommandScopeChat, BotCommandScopeDefau
     LabeledPrice, Message, PreCheckoutQuery, ReplyKeyboardMarkup, ReplyKeyboardRemove)
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from catalog_web import setup_catalog, indexnow_ping
+from seo_verify import setup_seo
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     CRYPTO_OK = True
@@ -653,7 +654,7 @@ class BanCheckMiddleware(BaseMiddleware):
                 except Exception: pass
             return None
         return await handler(event, data)
-CALLBACK_ALLOWED_PREFIXES = ("publish","pub_free","pub_paid","pub_package","pkg_","pkgrub_","free_continue","main_menu",
+CALLBACK_ALLOWED_PREFIXES = ("publish","seo_","pub_free","pub_paid","pub_package","pkg_","pkgrub_","free_continue","main_menu",
     "my_ads","profile","help","favorites_menu","ref_menu","subs_menu","sub_add","sub_list","sub_del_","adtype_",
     "sec_","cat_","subcat_","size_","del_","back_to_","photos_done","reset_ad","send_moderation","approve_",
     "reject_","lot_","remove_","renew_","reserve_","unreserve_","confirm_sold_","promote_","pay_","donatepay_done",
@@ -3641,6 +3642,43 @@ async def weekly_loop():
                 if last != td: await weekly_report(); last = td
         except Exception as e: log("weekly_loop:", e)
         await asyncio.sleep(60)
+@dp.message(Command("seo"))
+async def cmd_seo(m):
+    if m.from_user.id != ADMIN_ID: return
+    base = _site_base()
+    if not base: await m.answer("🌐 Задайте SITE_URL или RENDER_EXTERNAL_URL в Render."); return
+    try:
+        import catalog_web as cw
+        yt, gt = cw._yandex_token(), cw._google_token()
+    except Exception:
+        yt, gt = "", ""
+    key = _env("INDEXNOW_KEY")
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT COUNT(*) FROM listings WHERE status IN ('ACTIVE','RESERVED')") as c: n = (await c.fetchone())[0]
+    lines = [f"🌐 Витрина: {base}", f"📄 Объявлений: {n}", f"🗺 Sitemap: {base}/sitemap.xml", ""]
+    lines.append(f"🔎 Яндекс-файл: {base}/yandex_{yt}.html" if yt else "🔎 Яндекс-файл: не настроен")
+    lines.append("🏷 Яндекс-метатег: ✅" if _env("YANDEX_VERIFICATION") else "🏷 Яндекс-метатег: —")
+    lines.append("🏷 Google-метатег: ✅" if _env("GOOGLE_VERIFICATION") else "🏷 Google-метатег: —")
+    lines.append(f"🔑 Google-файл: {base}/{gt}.html" if gt else "🔑 Google-файл: —")
+    lines.append(f"⚡️ IndexNow: {base}/{key}.txt" if key else "⚡️ IndexNow: нет INDEXNOW_KEY")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🧪 Диагностика", url=f"{base}/verify")],
+        [InlineKeyboardButton(text="⚡️ Отправить все URL в IndexNow", callback_data="seo_ping")],
+        [InlineKeyboardButton(text="🗺 Sitemap", url=f"{base}/sitemap.xml")]])
+    await m.answer("\n".join(lines), reply_markup=kb, disable_web_page_preview=True)
+@dp.callback_query(F.data == "seo_ping")
+async def cb_seo_ping(cb):
+    if cb.from_user.id != ADMIN_ID: await safe_answer(cb, "Нет доступа", show_alert=True); return
+    base = _site_base()
+    if not base or not _env("INDEXNOW_KEY"):
+        await safe_answer(cb, "Задайте SITE_URL и INDEXNOW_KEY в Render.", show_alert=True); return
+    await safe_answer(cb, "Отправляю…")
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT id FROM listings WHERE status IN ('ACTIVE','RESERVED') ORDER BY id DESC LIMIT 1000") as c:
+            ids = [r[0] for r in await c.fetchall()]
+    urls = [base + "/"] + [base + f"/c/{s}" for s in ("electronics", "clothes", "art")] + [f"{base}/lot/{i}" for i in ids]
+    n = await indexnow_ping(urls)
+    await cb.message.answer(f"⚡️ IndexNow: отправлено {n} из {len(urls)} URL.")
 
 @dp.message(~F.text, F.chat.type == ChatType.PRIVATE)
 async def handle_non_text(m, state):
@@ -3706,6 +3744,7 @@ async def main():
     app = web.Application(client_max_size=1024*1024, middlewares=[webhook_guard])
     app.router.add_get("/health", health_check)
     setup_catalog(app, DB_PATH, bot)
+    setup_seo(app)
     app.router.add_get("/avito_oauth", avito_oauth_handler)
     SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET).register(app, path="/webhook")
     dp.message.outer_middleware(AdminErrorMiddleware()); dp.callback_query.outer_middleware(AdminErrorMiddleware())
