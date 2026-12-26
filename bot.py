@@ -28,6 +28,7 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 from catalog_web import setup_catalog, indexnow_ping
 from seo_verify import setup_seo
 from brand import setup_brand, reset_cache
+from seo_boost import setup_seo_boost
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     CRYPTO_OK = True
@@ -3738,7 +3739,7 @@ async def cmd_logocrop(m):
         await db.commit()
     reset_cache()
     await m.answer(f"✅ Кадр обновлён: {v}\nПроверьте: {_site_base()}/brand")
-    
+
 @dp.message(~F.text, F.chat.type == ChatType.PRIVATE)
 async def handle_non_text(m, state):
     if m.successful_payment or m.pinned_message or m.new_chat_members or m.left_chat_member: return
@@ -3805,6 +3806,7 @@ async def main():
     setup_catalog(app, DB_PATH, bot)
     setup_seo(app)
     setup_brand(app, DB_PATH)
+    setup_seo_boost(app)
     app.router.add_get("/avito_oauth", avito_oauth_handler)
     SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET).register(app, path="/webhook")
     dp.message.outer_middleware(AdminErrorMiddleware()); dp.callback_query.outer_middleware(AdminErrorMiddleware())
