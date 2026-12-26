@@ -536,15 +536,25 @@ async def indexnow_ping(urls):
     key = (os.getenv("INDEXNOW_KEY") or "").strip()
     base = (os.getenv("SITE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
     if not key or not base or not urls:
-        return
-    payload = {"host": base.split("://")[-1], "key": key,
-               "keyLocation": f"{base}/{key}.txt", "urlList": urls[:100]}
+        return 0
+    host = base.split("://")[-1]
+    sent = 0
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
-            async with s.post("https://yandex.com/indexnow", json=payload) as r:
-                await r.text()
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as s:
+            for i in range(0, min(len(urls), 1000), 100):
+                chunk = urls[i:i + 100]
+                payload = {"host": host, "key": key,
+                           "keyLocation": f"{base}/{key}.txt", "urlList": chunk}
+                try:
+                    async with s.post("https://yandex.com/indexnow", json=payload) as r:
+                        await r.text()
+                        if r.status in (200, 202):
+                            sent += len(chunk)
+                except Exception:
+                    pass
     except Exception:
         pass
+    return sent
 
 
 async def _ratings(app):
@@ -913,6 +923,94 @@ async def og_image(request):
                         headers={"Cache-Control": "public, max-age=86400"})
 
 
+def _yandex_token():
+    t = (os.getenv("YANDEX_TOKEN") or "7daf7d7c3ea76e5e").strip().replace("yandex_", "").replace(".html", "")
+    return t if re.fullmatch(r"[0-9a-fA-F]{8,64}", t) else ""
+
+
+def _google_token():
+    t = (os.getenv("GOOGLE_TOKEN") or "").strip().replace(".html", "").replace("google-site-verification:", "").strip()
+    if t and not t.startswith("google"):
+        t = "google" + t
+    return t if re.fullmatch(r"google[0-9a-zA-Z]{8,64}", t) else ""
+
+
+def _static_html(body):
+    async def h(request):
+        return web.Response(text=body, content_type="text/html", charset="utf-8")
+    return h
+
+
+async def api_indexnow(request):
+    key = (os.getenv("INDEXNOW_KEY") or "").strip()
+    if not key or request.query.get("key") != key:
+        raise web.HTTPForbidden(text="bad key")
+    base = _base(request)
+    lots = await _lots(request.app, 1000)
+    urls = [base + "/"] + [base + "/c/" + k for k, _, _ in SECTIONS] + [base + "/lot/" + str(l["id"]) for l in lots]
+    n = await indexnow_ping(urls)
+    return web.json_response({"sent": n, "total": len(urls)})
+
+
+VCSS = '''
+*{box-sizing:border-box}body{margin:0;background:#0b0718;color:#f7f2e8;font:16px/1.55 "Manrope",system-ui,sans-serif;padding:34px 18px}
+.w{max-width:860px;margin:0 auto}
+h1{font-size:30px;margin:0 0 6px;letter-spacing:-.02em}
+p.s{color:#a89fc9;margin:0 0 24px}
+.c{border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.045);border-radius:16px;padding:16px 18px;margin-bottom:12px;display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap}
+.c b{min-width:210px;font-size:14px;text-transform:uppercase;letter-spacing:.08em;color:#a89fc9}
+.v{flex:1;min-width:240px;word-break:break-all;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px}
+.ok{color:#c8ff3c;font-weight:700}.no{color:#ff4d5e;font-weight:700}
+a{color:#35e0ff}
+button{margin-top:18px;padding:13px 22px;border-radius:99px;border:0;cursor:pointer;font-weight:800;
+background:linear-gradient(92deg,#c8ff3c,#35e0ff);color:#100a22;font-size:15px}
+#r{margin-top:14px;color:#a89fc9;font-size:14px}
+'''
+
+
+async def verify_page(request):
+    app = request.app
+    base = _base(request)
+    yt, gt = _yandex_token(), _google_token()
+    key = (os.getenv("INDEXNOW_KEY") or "").strip()
+    ymeta = (os.getenv("YANDEX_VERIFICATION") or "").strip()
+    gmeta = (os.getenv("GOOGLE_VERIFICATION") or "").strip()
+    lots = await _lots(app, 5000)
+
+    def row(name, ok, value):
+        mark = '<span class="ok">готово</span>' if ok else '<span class="no">не настроено</span>'
+        return f'<div class="c"><b>{name}</b><div class="v">{mark}<br>{value}</div></div>'
+
+    rows = [
+        row("Витрина", True, f'<a href="/">{base}/</a>'),
+        row("Карта сайта", True, f'<a href="/sitemap.xml">{base}/sitemap.xml</a> · страниц: {len(lots) + 4}'),
+        row("robots.txt", True, f'<a href="/robots.txt">{base}/robots.txt</a>'),
+        row("Яндекс · HTML-файл", bool(yt), (f'<a href="/yandex_{yt}.html">{base}/yandex_{yt}.html</a>' if yt else "задайте YANDEX_TOKEN")),
+        row("Яндекс · метатег", bool(ymeta), "тег в head всех страниц" if ymeta else "задайте YANDEX_VERIFICATION"),
+        row("Google · метатег", bool(gmeta), "тег в head всех страниц" if gmeta else "задайте GOOGLE_VERIFICATION"),
+        row("Google · HTML-файл", bool(gt), (f'<a href="/{gt}.html">{base}/{gt}.html</a>' if gt else "задайте GOOGLE_TOKEN")),
+        row("IndexNow", bool(key), (f'<a href="/{key}.txt">{base}/{key}.txt</a>' if key else "задайте INDEXNOW_KEY")),
+    ]
+    btn = (f'<button id="ping">⚡️ Отправить все URL в IndexNow</button><div id="r"></div>'
+           if key else '<div id="r">IndexNow выключен: нет ключа.</div>')
+    script = ""
+    if key:
+        script = ("<script>document.getElementById('ping').onclick=async function(){"
+                  "var r=document.getElementById('r');r.textContent='Отправляю…';"
+                  f"try{{var x=await fetch('/api/indexnow?key={key}',{{method:'POST'}});"
+                  "var j=await x.json();r.textContent='Отправлено '+j.sent+' из '+j.total+' URL.';}"
+                  "catch(e){r.textContent='Ошибка: '+e;}}</script>")
+    body = ("<!doctype html><html lang='ru'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<meta name='robots' content='noindex,nofollow'><title>Диагностика SEO — JustTrade</title>"
+            f"<style>{VCSS}</style></head><body><div class='w'>"
+            "<h1>Диагностика подключения к поиску</h1>"
+            "<p class='s'>Проверьте, что все ссылки открываются без 404, затем подтверждайте права в вебмастерах.</p>"
+            + "".join(rows) + btn + "<p class='s' style='margin-top:22px'><a href='/'>← на витрину</a></p>"
+            f"</div>{script}</body></html>")
+    return web.Response(text=body, content_type="text/html", charset="utf-8")
+
+
 def setup_catalog(app, db_path, bot):
     app["jt_db"] = db_path
     app["jt_bot"] = bot
@@ -926,12 +1024,26 @@ def setup_catalog(app, db_path, bot):
     app.router.add_get("/sitemap.xml", sitemap)
     app.router.add_get("/robots.txt", robots)
     app.router.add_get("/catalog-og.png", og_image)
+    app.router.add_get("/verify", verify_page)
+    app.router.add_post("/api/indexnow", api_indexnow)
     for n_env, b_env in (("YANDEX_FILE_NAME", "YANDEX_FILE_BODY"),
                          ("GOOGLE_FILE_NAME", "GOOGLE_FILE_BODY")):
         n = (os.getenv(n_env) or "").strip().lstrip("/")
         b = (os.getenv(b_env) or "").strip()
         if n and b:
             app.router.add_get("/" + n, _static_text(b))
+    yt = _yandex_token()
+    if yt:
+        ybody = ("<html>\n"
+                 "    <head>\n"
+                 '        <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">\n'
+                 "    </head>\n"
+                 f"    <body>Verification: {yt}</body>\n"
+                 "</html>")
+        app.router.add_get(f"/yandex_{yt}.html", _static_html(ybody))
+    gt = _google_token()
+    if gt:
+        app.router.add_get(f"/{gt}.html", _static_text(f"google-site-verification: {gt}.html"))
     key = (os.getenv("INDEXNOW_KEY") or "").strip()
-    if key:
+    if re.fullmatch(r"[0-9a-fA-F]{16,64}", key):
         app.router.add_get(f"/{key}.txt", _static_text(key))
