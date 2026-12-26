@@ -27,7 +27,7 @@ from aiogram.types import (BotCommand, BotCommandScopeChat, BotCommandScopeDefau
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from catalog_web import setup_catalog, indexnow_ping
 from seo_verify import setup_seo
-from brand import setup_brand
+from brand import setup_brand, reset_cache
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     CRYPTO_OK = True
@@ -3681,6 +3681,64 @@ async def cb_seo_ping(cb):
     n = await indexnow_ping(urls)
     await cb.message.answer(f"⚡️ IndexNow: отправлено {n} из {len(urls)} URL.")
 
+@dp.message(Command("setlogo"))
+async def cmd_setlogo(m):
+    if m.from_user.id != ADMIN_ID: return
+    src = m.reply_to_message or m
+    data, mime = None, "image/png"
+    try:
+        if getattr(src, "photo", None):
+            fid = src.photo[-1].file_id
+        elif getattr(src, "document", None) and (src.document.mime_type or "").startswith("image/"):
+            fid = src.document.file_id; mime = src.document.mime_type or "image/png"
+            if (src.document.file_size or 0) > 4 * 1024 * 1024:
+                await m.answer("❌ Файл больше 4 МБ."); return
+        else:
+            await m.answer("Пришлите картинку и ответьте на неё /setlogo\nИли отправьте /setlogo вместе с фото."); return
+        tf = await bot.get_file(fid)
+        buf = io.BytesIO()
+        await bot.download_file(tf.file_path, buf)
+        data = buf.getvalue()
+    except Exception as e:
+        await m.answer(f"❌ Не удалось скачать: {escape_html(scrub(e))}"); return
+    if not data or len(data) < 500:
+        await m.answer("❌ Пустой файл."); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("CREATE TABLE IF NOT EXISTS brand_assets(key TEXT PRIMARY KEY, data BLOB, mime TEXT, ts TEXT)")
+        await db.execute("INSERT OR REPLACE INTO brand_assets (key, data, mime, ts) VALUES ('logo',?,?,?)",
+                         (data, mime, utc_now().isoformat()))
+        await db.commit()
+    reset_cache()
+    base = _site_base()
+    await m.answer(f"✅ Логотип обновлён ({len(data)//1024} КБ).\n\nЗнак: {base}/logo-mark\nПолный: {base}/logo-full\nСтраница: {base}/brand\n\nЕсли в шапке виден не тот фрагмент: /logocrop 0.315 0.21 0.685 0.57")
+@dp.message(Command("dellogo"))
+async def cmd_dellogo(m):
+    if m.from_user.id != ADMIN_ID: return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM brand_assets WHERE key='logo'")
+        await db.commit()
+    reset_cache()
+    await m.answer("↩️ Свой логотип убран. Используется файл из репозитория или встроенный знак.")
+@dp.message(Command("logocrop"))
+async def cmd_logocrop(m):
+    if m.from_user.id != ADMIN_ID: return
+    p = (m.text or "").split()
+    if len(p) < 5:
+        await m.answer("Кадрирование знака: /logocrop x1 y1 x2 y2\nДоли от 0 до 1. Пример:\n/logocrop 0.315 0.21 0.685 0.57"); return
+    try:
+        v = [float(x) for x in p[1:5]]
+    except ValueError:
+        await m.answer("❌ Нужны числа от 0 до 1."); return
+    if not all(0 <= x <= 1 for x in v) or v[2] <= v[0] or v[3] <= v[1]:
+        await m.answer("❌ Проверьте порядок: x1<x2, y1<y2, все от 0 до 1."); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("CREATE TABLE IF NOT EXISTS brand_assets(key TEXT PRIMARY KEY, data BLOB, mime TEXT, ts TEXT)")
+        await db.execute("INSERT OR REPLACE INTO brand_assets (key, data, mime, ts) VALUES ('crop',?,?,?)",
+                         (",".join(str(x) for x in v).encode(), "text/plain", utc_now().isoformat()))
+        await db.commit()
+    reset_cache()
+    await m.answer(f"✅ Кадр обновлён: {v}\nПроверьте: {_site_base()}/brand")
+    
 @dp.message(~F.text, F.chat.type == ChatType.PRIVATE)
 async def handle_non_text(m, state):
     if m.successful_payment or m.pinned_message or m.new_chat_members or m.left_chat_member: return
@@ -3746,7 +3804,7 @@ async def main():
     app.router.add_get("/health", health_check)
     setup_catalog(app, DB_PATH, bot)
     setup_seo(app)
-    setup_brand(app)
+    setup_brand(app, DB_PATH)
     app.router.add_get("/avito_oauth", avito_oauth_handler)
     SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET).register(app, path="/webhook")
     dp.message.outer_middleware(AdminErrorMiddleware()); dp.callback_query.outer_middleware(AdminErrorMiddleware())
