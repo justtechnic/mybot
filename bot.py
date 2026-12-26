@@ -27,6 +27,7 @@ from aiogram.types import (BotCommand, BotCommandScopeChat, BotCommandScopeDefau
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from catalog_web import setup_catalog, indexnow_ping
 from seo_verify import setup_seo
+from brand import setup_brand
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     CRYPTO_OK = True
@@ -3745,6 +3746,7 @@ async def main():
     app.router.add_get("/health", health_check)
     setup_catalog(app, DB_PATH, bot)
     setup_seo(app)
+    setup_brand(app)
     app.router.add_get("/avito_oauth", avito_oauth_handler)
     SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET).register(app, path="/webhook")
     dp.message.outer_middleware(AdminErrorMiddleware()); dp.callback_query.outer_middleware(AdminErrorMiddleware())
