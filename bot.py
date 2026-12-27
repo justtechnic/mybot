@@ -3782,6 +3782,11 @@ async def chat_seller_reply(m):
                          (r["chat_id"], "seller", (m.text or "")[:500], utc_now().isoformat()))
         await db.commit()
     await m.answer("✅ Передано покупателю на сайте.")
+@dp.message(Command("addtables"))
+async def cmd_addtables(m):
+    if m.from_user.id != ADMIN_ID: return
+    await init_web_db(DB_PATH)
+    await m.answer("✅ Веб-таблицы созданы/проверены:\n• web_sessions\n• web_pending\n• site_drafts\n• site_photos\n• chats\n• chat_messages\n• web_ledger")
 @dp.message(Command("addcols"))
 async def cmd_addcols(m):
     if m.from_user.id != ADMIN_ID: return
