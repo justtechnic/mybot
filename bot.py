@@ -463,7 +463,8 @@ async def init_db():
             full_caption TEXT, reserved_until TIMESTAMP, used_balance INTEGER DEFAULT 0, auto_renew_count INTEGER DEFAULT 0, text_hash TEXT)""")
         await db.execute("""CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, first_seen TIMESTAMP,
             verified INTEGER DEFAULT 0, blocked INTEGER DEFAULT 0, banned INTEGER DEFAULT 0, ban_reason TEXT,
-            post_balance INTEGER DEFAULT 0, referrer_id INTEGER, auto_renew INTEGER DEFAULT 0, notify_fav INTEGER DEFAULT 1, show_in_top INTEGER DEFAULT 1)""")
+            post_balance INTEGER DEFAULT 0, referrer_id INTEGER, auto_renew INTEGER DEFAULT 0, notify_fav INTEGER DEFAULT 1, show_in_top INTEGER DEFAULT 1,
+            web_enabled INTEGER DEFAULT 0, web_consent_at TEXT)""")
         await db.execute("""CREATE TABLE IF NOT EXISTS subscriptions (id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL, keyword TEXT NOT NULL, created_at TIMESTAMP)""")
         await db.execute("""CREATE TABLE IF NOT EXISTS payments (charge_id TEXT PRIMARY KEY, user_id INTEGER,
@@ -495,7 +496,8 @@ async def init_db():
         async with db.execute("PRAGMA table_info(users)") as cur: uc = {r[1] for r in await cur.fetchall()}
         for col, ct in (("auto_renew","INTEGER DEFAULT 0"),("notify_fav","INTEGER DEFAULT 1"),("show_in_top","INTEGER DEFAULT 1"),
                         ("verified","INTEGER DEFAULT 0"),("blocked","INTEGER DEFAULT 0"),("banned","INTEGER DEFAULT 0"),
-                        ("ban_reason","TEXT"),("post_balance","INTEGER DEFAULT 0"),("referrer_id","INTEGER")):
+                        ("ban_reason","TEXT"),("post_balance","INTEGER DEFAULT 0"),("referrer_id","INTEGER"),
+                        ("web_enabled","INTEGER DEFAULT 0"),("web_consent_at","TEXT")):
             if col not in uc:
                 try: await db.execute(f"ALTER TABLE users ADD COLUMN {col} {ct}"); await db.commit()
                 except sqlite3.OperationalError: pass
@@ -2922,18 +2924,18 @@ async def setup_bot_commands():
         BotCommand(command="week", description="📊 За неделю"), BotCommand(command="weekly", description="📊 Итоги недели"),
         BotCommand(command="dup", description="🔎 Проверить дубль"), BotCommand(command="refill", description="👑 Staf баланс"),
         BotCommand(command="dbcheck", description="🗂 Таблицы"), BotCommand(command="fix_buttons", description="🔘 Кнопки"),
-        BotCommand(command="ban", description="⛔ Бан"), BotCommand(command="unban", description="✅ Разбан"),
-        BotCommand(command="balance", description="📦 Баланс"), BotCommand(command="news", description="📰 Новости"),
-        BotCommand(command="news_on", description="🟢 Автосбор"), BotCommand(command="news_off", description="🔴 Стоп"),
-        BotCommand(command="newsphoto", description="🖼 Фото"), BotCommand(command="news_stats", description="📈 Новости"),
-        BotCommand(command="stats", description="📊 Статистика"), BotCommand(command="check_ads", description="📋 Объявления"),
-        BotCommand(command="dbinfo", description="🗂 База"), BotCommand(command="broadcast", description="📢 Рассылка"),
-        BotCommand(command="send", description="✉️ Написать"), BotCommand(command="users", description="👥 Пользователи"),
-        BotCommand(command="fix_tags", description="♻️ Посты"), BotCommand(command="chat_clean", description="🧹 Клавиатура"),
-        BotCommand(command="chat_reset", description="♻️ Чат"), BotCommand(command="chat_unpin", description="📌 Открепить"),
-        BotCommand(command="chat_del", description="🗑 Удалить"), BotCommand(command="reload_menu", description="🔄 Меню"),
-        BotCommand(command="avito_status", description="🚘 Авито"), BotCommand(command="avito_test", description="🔎 Авито API"),
-        BotCommand(command="avito_auth", description="🔑 Авито вход")]
+        BotCommand(command="addcols", description="🩹 Миграция БД"), BotCommand(command="ban", description="⛔ Бан"),
+        BotCommand(command="unban", description="✅ Разбан"), BotCommand(command="balance", description="📦 Баланс"),
+        BotCommand(command="news", description="📰 Новости"), BotCommand(command="news_on", description="🟢 Автосбор"),
+        BotCommand(command="news_off", description="🔴 Стоп"), BotCommand(command="newsphoto", description="🖼 Фото"),
+        BotCommand(command="news_stats", description="📈 Новости"), BotCommand(command="stats", description="📊 Статистика"),
+        BotCommand(command="check_ads", description="📋 Объявления"), BotCommand(command="dbinfo", description="🗂 База"),
+        BotCommand(command="broadcast", description="📢 Рассылка"), BotCommand(command="send", description="✉️ Написать"),
+        BotCommand(command="users", description="👥 Пользователи"), BotCommand(command="fix_tags", description="♻️ Посты"),
+        BotCommand(command="chat_clean", description="🧹 Клавиатура"), BotCommand(command="chat_reset", description="♻️ Чат"),
+        BotCommand(command="chat_unpin", description="📌 Открепить"), BotCommand(command="chat_del", description="🗑 Удалить"),
+        BotCommand(command="reload_menu", description="🔄 Меню"), BotCommand(command="avito_status", description="🚘 Авито"),
+        BotCommand(command="avito_test", description="🔎 Авито API"), BotCommand(command="avito_auth", description="🔑 Авито вход")]
     for sc, cm in ((BotCommandScopeDefault(), []), (BotCommandScopeAllGroupChats(), []), (BotCommandScopeAllChatAdministrators(), []),
                    (BotCommandScopeAllPrivateChats(), []), (BotCommandScopeChat(chat_id=ADMIN_ID), ac)):
         try: await bot.set_my_commands(cm, scope=sc)
@@ -3780,6 +3782,19 @@ async def chat_seller_reply(m):
                          (r["chat_id"], "seller", (m.text or "")[:500], utc_now().isoformat()))
         await db.commit()
     await m.answer("✅ Передано покупателю на сайте.")
+@dp.message(Command("addcols"))
+async def cmd_addcols(m):
+    if m.from_user.id != ADMIN_ID: return
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("PRAGMA table_info(users)") as c:
+            cols = {r[1] for r in await c.fetchall()}
+        added = []
+        if "web_enabled" not in cols:
+            await db.execute("ALTER TABLE users ADD COLUMN web_enabled INTEGER DEFAULT 0"); added.append("web_enabled")
+        if "web_consent_at" not in cols:
+            await db.execute("ALTER TABLE users ADD COLUMN web_consent_at TEXT"); added.append("web_consent_at")
+        await db.commit()
+    await m.answer(f"✅ Добавлено: {', '.join(added) if added else 'ничего (уже есть)'}")
 
 @dp.message(~F.text, F.chat.type == ChatType.PRIVATE)
 async def handle_non_text(m, state):
