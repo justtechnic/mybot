@@ -1,4 +1,4 @@
-# ============ web_app.py v3 — исправленная версия ============
+# ============ web_app.py — финальная версия ============
 import os, json, time, hmac, hashlib, secrets, html
 from datetime import datetime, timedelta
 import aiosqlite
@@ -173,14 +173,27 @@ async def ledger(app, uid):
 
 
 async def r_login(request):
-    if await current_user(request.app, request):
+    app = request.app
+    if await current_user(app, request):
         raise web.HTTPFound("/me")
-    me = await request.app["web_bot"].get_me()
-    body = ("<div class='card'><h2>Вход в кабинет</h2><p class='mut'>Без паролей: одной кнопкой через Telegram. "
-            "Первый вход потребует подтверждения в боте — это защита от чужих привязок.</p>"
-            "<div class='tgbtn'><script async src='https://telegram.org/js/telegram-widget.js?22' "
-            f"data-telegram-login='{_e(me.username)}' data-size='large' data-auth-url='{_base(request)}/tg_auth' "
-            "data-request-access='write'></script></div></div>")
+    bot = app["web_bot"]
+    bot_username = bot.username
+    reason = request.query.get("reason", "")
+    notice = ""
+    if reason == "required":
+        notice = "<div class='okb'>Для публикации объявлений нужно авторизоваться через Telegram.</div>"
+    body = (notice + "<div class='card'>"
+            "<h2>Вход через Telegram</h2>"
+            "<p class='mut'>Для публикации объявлений нужна авторизация через Telegram-бот.</p>"
+            "<ol style='color:#c6d6f5;padding-left:20px;margin:16px 0'>"
+            "<li>Откройте бота <a href='https://t.me/" + _e(bot_username) + "' target='_blank'>@" + _e(bot_username) + "</a></li>"
+            "<li>Нажмите кнопку «Войти на сайт» или отправьте /start web_login</li>"
+            "<li>Нажмите «✅ Подтвердить вход» в сообщении бота</li>"
+            "<li>Вы автоматически войдёте в кабинет</li>"
+            "</ol>"
+            f"<div class='row'><a class='btn' href='https://t.me/{_e(bot_username)}?start=web_login'>✈️ Открыть бота</a>"
+            "<a class='btn ghost' href='/'>На главную</a></div>"
+            "</div>")
     return web.Response(text=page("Вход", body), content_type="text/html", charset="utf-8")
 
 
@@ -224,7 +237,7 @@ async def r_webenter(request):
         async with db.execute("SELECT * FROM web_pending WHERE token=?", (token,)) as c:
             row = await c.fetchone()
         if not row or row["status"] != "ALLOWED" or row["expires_at"] < _now():
-            return web.Response(text=page("Ошибка", "<div class='err'>Ссылка недействительна. Начните вход заново.</div><div class='row'><a class='btn' href='/login'>Войти</a></div>"),
+            return web.Response(text=page("Ошибка", "<div class='err'>Ссылка недействительна или устарела. Запросите новую в боте.</div>"),
                                 status=403, content_type="text/html", charset="utf-8")
         await db.execute("UPDATE web_pending SET status='USED' WHERE token=?", (token,))
         st = secrets.token_urlsafe(32)
@@ -283,8 +296,6 @@ def _lot_row(app, l, uid):
     return (f"<div class='lot'><img src='{img}' alt='' onerror=\"this.style.display='none'\"><div class='t'><b>{_e(l['model'])}</b>"
             f"<span class='mut'>{_e(l['price'])} ₽ · {_e(l['city'] or '—')} · #{l['id']}</span></div>"
             f"<div class='acts'>{''.join(a)}</div></div>")
-
-
 async def r_me(request):
     app = request.app
     uid = await current_user(app, request)
@@ -601,7 +612,8 @@ async def send_moderation_card(app, listing_id, uid, note=""):
 async def r_new_get(request):
     app = request.app
     uid = await current_user(app, request)
-    if not uid: raise web.HTTPFound("/login")
+    if not uid:
+        raise web.HTTPFound("/login?reason=required")
     b = await bal(app, uid)
     return web.Response(text=page("Новое объявление", f"<p class='mut'>Баланс постов: <b>{b}</b></p>" + FORM, user=uid),
                         content_type="text/html", charset="utf-8")
