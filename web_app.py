@@ -1,4 +1,4 @@
-# ============ web_app.py v2 — кабинет JustTrade: всё кроме приёма денег ============
+# ============ web_app.py v3 — исправленная версия ============
 import os, json, time, hmac, hashlib, secrets, html
 from datetime import datetime, timedelta
 import aiosqlite
@@ -172,11 +172,10 @@ async def ledger(app, uid):
             return await c.fetchall()
 
 
-# ---------- вход ----------
-async def r_login(app, request):
-    if await current_user(app, request):
+async def r_login(request):
+    if await current_user(request.app, request):
         raise web.HTTPFound("/me")
-    me = await app["web_bot"].get_me()
+    me = await request.app["web_bot"].get_me()
     body = ("<div class='card'><h2>Вход в кабинет</h2><p class='mut'>Без паролей: одной кнопкой через Telegram. "
             "Первый вход потребует подтверждения в боте — это защита от чужих привязок.</p>"
             "<div class='tgbtn'><script async src='https://telegram.org/js/telegram-widget.js?22' "
@@ -185,7 +184,8 @@ async def r_login(app, request):
     return web.Response(text=page("Вход", body), content_type="text/html", charset="utf-8")
 
 
-async def r_tg_auth(app, request):
+async def r_tg_auth(request):
+    app = request.app
     data = verify_tg(app["web_bot"], dict(request.query))
     if not data:
         return web.Response(text=page("Ошибка", "<div class='err'>Не удалось подтвердить вход.</div>"), status=400, content_type="text/html", charset="utf-8")
@@ -199,8 +199,7 @@ async def r_tg_auth(app, request):
         token = secrets.token_urlsafe(24)
         exp = (datetime.utcnow() + timedelta(minutes=15)).isoformat()
         async with aiosqlite.connect(app["web_db"]) as db:
-            await db.execute("INSERT OR REPLACE INTO web_pending (token, user_id, status, created_at, expires_at) VALUES (?,'NEW' and ? or 'NEW',?,?)".replace("'NEW' and ? or 'NEW'", "?"), (token, uid, _now(), exp)) if False else await db.execute(
-                "INSERT OR REPLACE INTO web_pending (token, user_id, status, created_at, expires_at) VALUES (?,?, 'NEW',?,?)", (token, uid, _now(), exp))
+            await db.execute("INSERT OR REPLACE INTO web_pending (token, user_id, status, created_at, expires_at) VALUES (?, ?, 'NEW', ?, ?)", (token, uid, _now(), exp))
             await db.commit()
         link = await bot_link(app, "web_" + token)
         body = ("<div class='card'><h2>Нужно подтверждение в Telegram</h2>"
@@ -217,7 +216,8 @@ async def r_tg_auth(app, request):
     resp = web.HTTPFound("/me"); _set_cookie(resp, token); raise resp
 
 
-async def r_webenter(app, request):
+async def r_webenter(request):
+    app = request.app
     token = request.match_info["token"]
     async with aiosqlite.connect(app["web_db"]) as db:
         db.row_factory = aiosqlite.Row
@@ -234,15 +234,16 @@ async def r_webenter(app, request):
     resp = web.HTTPFound("/me"); _set_cookie(resp, st); raise resp
 
 
-async def r_logout(app, request):
+async def r_logout(request):
     t = request.cookies.get("jt_sid")
     if t:
-        async with aiosqlite.connect(app["web_db"]) as db:
+        async with aiosqlite.connect(request.app["web_db"]) as db:
             await db.execute("DELETE FROM web_sessions WHERE token=?", (t,)); await db.commit()
     resp = web.HTTPFound("/"); resp.del_cookie("jt_sid", path="/"); raise resp
 
 
-async def r_webrevoke(app, request):
+async def r_webrevoke(request):
+    app = request.app
     uid = await current_user(app, request)
     if not uid: raise web.HTTPFound("/login")
     async with aiosqlite.connect(app["web_db"]) as db:
@@ -252,7 +253,6 @@ async def r_webrevoke(app, request):
     resp.del_cookie("jt_sid", path="/"); return resp
 
 
-# ---------- кабинет ----------
 async def _my_lots(app, uid):
     async with aiosqlite.connect(app["web_db"]) as db:
         db.row_factory = aiosqlite.Row
@@ -285,7 +285,8 @@ def _lot_row(app, l, uid):
             f"<div class='acts'>{''.join(a)}</div></div>")
 
 
-async def r_me(app, request):
+async def r_me(request):
+    app = request.app
     uid = await current_user(app, request)
     if not uid: raise web.HTTPFound("/login")
     tab = request.query.get("tab", "overview")
@@ -378,8 +379,8 @@ async def r_me(app, request):
     return web.Response(text=page("Кабинет", body, user=uid, tab=tab), content_type="text/html", charset="utf-8")
 
 
-# ---------- действия ----------
-async def r_act(app, request):
+async def r_act(request):
+    app = request.app
     uid = await current_user(app, request)
     if not uid: raise web.HTTPFound("/login")
     form = await request.post()
@@ -489,7 +490,8 @@ async def r_act(app, request):
     return web.Response(text=page("Готово", body, user=uid), content_type="text/html", charset="utf-8")
 
 
-async def r_edit(app, request):
+async def r_edit(request):
+    app = request.app
     uid = await current_user(app, request)
     if not uid: raise web.HTTPFound("/login")
     lid = int(request.match_info["lid"])
@@ -509,7 +511,8 @@ async def r_edit(app, request):
     return web.Response(text=page("Редактирование", body, user=uid), content_type="text/html", charset="utf-8")
 
 
-async def r_stats(app, request):
+async def r_stats(request):
+    app = request.app
     uid = await current_user(app, request)
     if not uid: raise web.HTTPFound("/login")
     lid = int(request.match_info["lid"])
@@ -530,7 +533,8 @@ async def r_stats(app, request):
     return web.Response(text=page("Статистика", body, user=uid), content_type="text/html", charset="utf-8")
 
 
-async def r_schats(app, request):
+async def r_schats(request):
+    app = request.app
     uid = await current_user(app, request)
     if not uid: raise web.HTTPFound("/login")
     cid = int(request.match_info["cid"])
@@ -550,7 +554,6 @@ async def r_schats(app, request):
     return web.Response(text=page("Чат", body, user=uid), content_type="text/html", charset="utf-8")
 
 
-# ---------- публикация и чат покупателя (как в v1) ----------
 FORM = """
 <div class='card'><h2>Новое объявление</h2>
 <form method='post' action='/new' enctype='multipart/form-data'>
@@ -595,7 +598,8 @@ async def send_moderation_card(app, listing_id, uid, note=""):
         pass
 
 
-async def r_new_get(app, request):
+async def r_new_get(request):
+    app = request.app
     uid = await current_user(app, request)
     if not uid: raise web.HTTPFound("/login")
     b = await bal(app, uid)
@@ -603,7 +607,8 @@ async def r_new_get(app, request):
                         content_type="text/html", charset="utf-8")
 
 
-async def r_new_post(app, request):
+async def r_new_post(request):
+    app = request.app
     uid = await current_user(app, request)
     if not uid: raise web.HTTPFound("/login")
     form = await request.post()
@@ -652,8 +657,8 @@ async def r_new_post(app, request):
                         content_type="text/html", charset="utf-8")
 
 
-async def r_sitephoto(app, request):
-    ph = await get_site_photos(app["web_db"], request.match_info["owner"], int(request.match_info["oid"]))
+async def r_sitephoto(request):
+    ph = await get_site_photos(request.app["web_db"], request.match_info["owner"], int(request.match_info["oid"]))
     i = int(request.match_info["idx"])
     if i >= len(ph): raise web.HTTPNotFound()
     return web.Response(body=ph[i][0], content_type=ph[i][1], headers={"Cache-Control": "public, max-age=86400"})
@@ -675,7 +680,8 @@ async def _chat_for(app, lid, buyer_id):
         return cid, l
 
 
-async def r_chat(app, request):
+async def r_chat(request):
+    app = request.app
     uid = await current_user(app, request)
     if not uid: raise web.HTTPFound("/login")
     lid = int(request.match_info["lid"])
@@ -693,7 +699,8 @@ async def r_chat(app, request):
     return web.Response(text=page("Чат", body, user=uid), content_type="text/html", charset="utf-8")
 
 
-async def r_chat_poll(app, request):
+async def r_chat_poll(request):
+    app = request.app
     uid = await current_user(app, request)
     if not uid: raise web.HTTPForbidden()
     cid = int(request.match_info["cid"]); since = int(request.query.get("since", 0) or 0)
@@ -706,7 +713,8 @@ async def r_chat_poll(app, request):
     return web.json_response({"items": [dict(r) for r in rows], "last": rows[-1]["id"] if rows else since})
 
 
-async def r_chat_send(app, request):
+async def r_chat_send(request):
+    app = request.app
     uid = await current_user(app, request)
     if not uid: raise web.HTTPForbidden()
     cid = int(request.match_info["cid"])
