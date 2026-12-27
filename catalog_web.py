@@ -224,6 +224,13 @@ background:linear-gradient(135deg,var(--lime),var(--cyan));color:#100a22;font-si
 .dpanel{width:100%;top:auto;height:92vh;border-radius:22px 22px 0 0;border-left:0;border-top:1px solid rgba(255,255,255,.14);animation:up .32s cubic-bezier(.2,.85,.3,1)}
 @keyframes up{from{transform:translateY(60px);opacity:.5}}
 .how{padding:22px}.brand span{display:none}}
+.ftoggle{display:none}
+@media (max-width:900px){
+.filters{position:static;top:auto;z-index:auto}
+.ftoggle{display:inline-flex;width:100%;justify-content:center}
+.filters.collapsed .frow{display:none}
+.filters.collapsed .ftoggle{margin-bottom:0}
+}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.reveal{opacity:1;transform:none}}
 '''
 
@@ -385,6 +392,11 @@ function initCatalog(){
  var cs=Object.keys(cities).sort(function(a,b){return a.localeCompare(b,"ru")});
  var sel=$("#city");if(sel)sel.innerHTML='<option value="">Все города</option>'+cs.map(function(c){return '<option value="'+esc(c)+'">'+esc(c)+'</option>'}).join("");
  applyToUI();
+ var ft=$("#ftoggle");
+ if(ft){var fp=ft.closest(".filters");
+  ft.onclick=function(){fp.classList.toggle("collapsed");
+   ft.textContent=fp.classList.contains("collapsed")?"⚙️ Показать фильтры":"⚙️ Скрыть фильтры"};
+  if(window.innerWidth<=900){fp.classList.add("collapsed");ft.textContent="⚙️ Показать фильтры"}}
  var q=$("#q"),t;
  if(q)q.addEventListener("input",function(){clearTimeout(t);t=setTimeout(function(){S.q=q.value;render()},160)});
  $$(".chip[data-sec]").forEach(function(c){c.onclick=function(){S.sec=c.dataset.sec||"";render()}});
@@ -680,6 +692,7 @@ def _catalog_body(lots, cities, sec_key, boturl):
 </div></section>
 <section id="lots"><div class="wrap">
 <div class="filters">
+<button class="chip ftoggle" id="ftoggle" type="button">⚙️ Фильтры и сортировка</button>
 <div class="frow">
 <button class="chip" data-sec="">Все разделы</button>
 <button class="chip" data-sec="electronics">📱 Электроника</button>
