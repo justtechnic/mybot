@@ -80,19 +80,22 @@ CATEGORY_CODES = {
         ("parts","Запчасти/лот","🧩 Запчасти/лот"),("services","Услуги","🔨 Услуги"),("other","Прочее","🎮 Прочее")],
     "Одежда": [("outer","Верхняя одежда","Верхняя одежда"),
         ("shoulder","Плечевые и поясные изделия","Плечевые и поясные изделия"),
-        ("head","Головные уборы и аксессуары","Головные уборы и аксессуары")],
+        ("head","Головные уборы и аксессуары","Головные уборы и аксессуары"),
+        ("other_c","Прочее","🧺 Прочее")],
     "Искусство": [("paint","Живопись и постеры","Живопись и постеры"),
         ("figure","Фигурки и статуэтки","Фигурки и статуэтки"),("book","Книги и документы","Книги и документы"),
-        ("hand","Ручная работа","Ручная работа"),("artother","Другое","Другое")]}
+        ("hand","Ручная работа","Ручная работа"),("artother","Прочее","🧺 Прочее")]}
 CODE_TO_CATEGORY = {c: (s, n) for s, items in CATEGORY_CODES.items() for c, n, _ in items}
 SUBCATEGORIES = {
     "Электроника": {"Аудио": ["Наушники","Колонка","Микрофон"], "Запчасти/лот": ["Запчасти","Лот"],
         "Прочее": ["Аксессуары","Приставка","Дисплей","Клавиатура","Мышка"]},
     "Одежда": {"Верхняя одежда": ["Пальто","Куртки","Плащи","Пуховики","Ветровки"],
         "Плечевые и поясные изделия": ["Футболки","Рубашки","Свитеры","Платья","Костюмы","Брюки","Юбки","Шорты"],
-        "Головные уборы и аксессуары": ["Шапки","Кепки","Перчатки","Шарфы","Ремни"]},
+        "Головные уборы и аксессуары": ["Шапки","Кепки","Перчатки","Шарфы","Ремни"],
+        "Прочее": ["Обувь","Сумки и рюкзаки","Аксессуары","Текстиль"]},
     "Искусство": {"Живопись и постеры": ["Картина","Постер","Гобелен"],
-        "Фигурки и статуэтки": ["Статуэтка","Фигура"], "Книги и документы": ["Книга","Документ","Автограф"]}}
+        "Фигурки и статуэтки": ["Статуэтка","Фигура"], "Книги и документы": ["Книга","Документ","Автограф"],
+        "Прочее": ["Декор и интерьер","Коллекционное","Материалы для творчества"]}}
 NO_SIZE_CATEGORIES = {"Прочее","Услуги","Запчасти/лот","Аудио"}
 CLOTHES_SIZES = ["XS","S","M","L","XL","2XL","3XL","4XL","5XL"]
 HASHTAG_ALIASES = {"Запчасти/лот": "ЗапчастиЛот"}
@@ -162,6 +165,7 @@ dp = Dispatcher(storage=MemoryStorage())
 
 class AdForm(StatesGroup):
     choosing_section = State(); choosing_category = State(); choosing_subcategory = State()
+    entering_custom_subcategory = State()
     entering_model = State(); entering_memory = State(); entering_size = State()
     entering_description = State(); entering_price = State(); entering_city = State()
     choosing_delivery = State(); uploading_photos = State(); preview = State()
@@ -309,7 +313,8 @@ class TextAnswer(BaseFilter):
 class NotInFormState(BaseFilter):
     async def __call__(self, m, state):
         return await state.get_state() not in (AdForm.uploading_photos.state, AdForm.waiting_for_restore_db.state,
-            NewsEdit.waiting_photo.state, LotEdit.waiting_value.state, ReviewEdit.waiting_text.state)
+            NewsEdit.waiting_photo.state, LotEdit.waiting_value.state, ReviewEdit.waiting_text.state,
+            AdForm.entering_custom_subcategory.state)
 def build_post_text(ad, status="АКТУАЛЬНО", author_tag=None, author_id=None, verified=False, max_len=MAX_CAPTION, rating_txt=""):
     model, price, city = str(row_get(ad,"model","—")), str(row_get(ad,"price","—")), str(row_get(ad,"city","—"))
     description, delivery = str(row_get(ad,"description","")), str(row_get(ad,"delivery","—"))
@@ -606,6 +611,7 @@ def category_kb(s):
     return InlineKeyboardMarkup(inline_keyboard=kb)
 def subcategory_kb(sc):
     kb = [[InlineKeyboardButton(text=n, callback_data=f"subcat_{n}")] for n in sc]
+    kb.append([InlineKeyboardButton(text="🧺 Прочее — написать своё", callback_data="subcat_custom")])
     kb.append([InlineKeyboardButton(text="↩️ Назад", callback_data="back_to_category")])
     kb.append([InlineKeyboardButton(text="🏡 В главное меню", callback_data="main_menu")])
     return InlineKeyboardMarkup(inline_keyboard=kb)
@@ -1449,6 +1455,22 @@ async def cb_category(cb, state):
     else:
         await state.set_state(AdForm.entering_model); t, k = name_step_content(await state.get_data()); await safe_edit_or_caption(cb.message, t, k)
     await safe_answer(cb)
+@dp.callback_query(F.data == "subcat_custom", AdForm.choosing_subcategory)
+async def cb_subcat_custom(cb, state):
+    await state.set_state(AdForm.entering_custom_subcategory)
+    d = await state.get_data()
+    await safe_edit_or_caption(cb.message,
+        f"{form_label(d)}, 🧺Прочее\nНапишите, что это за вещь.\nНапример: «Чехол для ноутбука», «Ваза», «Кроссовки».\nДо 60 символов.",
+        step_kb("back_to_subcategory"))
+    await safe_answer(cb)
+@dp.message(AdForm.entering_custom_subcategory, TextAnswer())
+async def process_custom_subcategory(m, state):
+    txt = await get_clean_text(m, 60)
+    if txt is None: return
+    await state.update_data(subcategory=txt, model=None, memory=None)
+    await state.set_state(AdForm.entering_model)
+    t, k = name_step_content(await state.get_data())
+    await m.answer(t, reply_markup=k)
 @dp.callback_query(F.data.startswith("subcat_"), AdForm.choosing_subcategory)
 async def cb_subcategory(cb, state):
     await state.update_data(subcategory=cb.data.replace("subcat_", "", 1), model=None, memory=None)
@@ -2117,18 +2139,58 @@ async def _news_download_image(url, referer=None):
     if not data or len(data) < 5000: return None
     if data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or (data[:4] == b"RIFF" and data[8:12] == b"WEBP") or data[:6] in (b"GIF87a", b"GIF89a"): return data
     return None
+def _topic_placeholder(topic):
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception:
+        return None
+    cfg = NEWS_TOPICS.get(topic, {})
+    W, H = 1200, 800
+    colors = {"tech": ((21, 51, 201), (53, 224, 255)),
+              "fashion": ((190, 24, 93), (255, 180, 61)),
+              "art": ((124, 92, 255), (53, 224, 255)),
+              "world": ((11, 61, 46), (61, 220, 151))}
+    c1, c2 = colors.get(topic, ((21, 51, 201), (53, 224, 255)))
+    im = Image.new("RGB", (W, H), c1)
+    d = ImageDraw.Draw(im)
+    for y in range(H):
+        t = y / (H - 1)
+        d.line([(0, y), (W, y)], fill=(int(c1[0] + (c2[0] - c1[0]) * t),
+                                      int(c1[1] + (c2[1] - c1[1]) * t),
+                                      int(c1[2] + (c2[2] - c1[2]) * t)))
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0)); od = ImageDraw.Draw(ov)
+    od.ellipse((W - 500, -200, W + 200, 500), fill=(255, 255, 255, 26))
+    od.ellipse((-200, H - 400, 400, H + 200), fill=(255, 255, 255, 20))
+    im = Image.alpha_composite(im.convert("RGBA"), ov).convert("RGB")
+    d = ImageDraw.Draw(im)
+    def font(sz):
+        for p in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+            try: return ImageFont.truetype(p, sz)
+            except Exception: continue
+        try: return ImageFont.load_default(size=sz)
+        except Exception: return ImageFont.load_default()
+    d.text((80, 120), cfg.get("tag", ""), font=font(44), fill=(255, 255, 255))
+    d.text((80, 300), cfg.get("name", "Новости").upper(), font=font(110), fill=(255, 255, 255))
+    d.text((80, 450), "JustTrade · Новости", font=font(44), fill=(235, 240, 255))
+    buf = io.BytesIO(); im.save(buf, "JPEG", quality=88)
+    return buf.getvalue()
 async def _stock_image(topic):
     en = {"tech": ["smartphone", "laptop computer", "headphones", "circuit board"],
           "fashion": ["dress fashion", "fashion show runway", "coat clothing", "handbag leather", "sneakers"],
           "art": ["oil painting", "sculpture marble", "art gallery exhibition", "museum painting", "fresco"],
           "world": ["galaxy stars", "telescope observatory", "archaeology excavation", "laboratory scientist", "dinosaur skeleton", "ocean wave"]}
     kws = en.get(topic, []) + TOPIC_IMAGE_KEYWORDS.get(topic, [])
+    hdr = {"User-Agent": "JustTradeNewsBot/1.0 (https://t.me/justtradegroup_bot; contact @justtechnic1)",
+           "Accept": "application/json"}
     for kw in kws:
         try:
             api = ("https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch="
                    f"{quote(kw + ' filetype:bitmap')}&gsrlimit=8&gsrnamespace=6&prop=imageinfo&iiprop=url|size|mime&format=json")
-            data, _, _ = await _news_http(api, max_bytes=400_000)
-            js = json.loads(data.decode("utf-8", "ignore"))
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20), headers=hdr) as s:
+                async with s.get(api) as r:
+                    if r.status != 200: continue
+                    js = await r.json(content_type=None)
             pages = ((js.get("query") or {}).get("pages") or {})
             for pg in pages.values():
                 ii = (pg.get("imageinfo") or [{}])[0]
@@ -2136,7 +2198,7 @@ async def _stock_image(topic):
                 w, h = ii.get("width") or 0, ii.get("height") or 0
                 lw = u.lower()
                 if not u.startswith("http"): continue
-                if mime not in ("image/jpeg", "image/png", "image/webp"): continue
+                if mime and mime not in ("image/jpeg", "image/png", "image/webp"): continue
                 if any(b in lw for b in ("logo", "icon", "flag", "emblem", "signature", "map", "diagram", "chart")): continue
                 if w and h and (w < 400 or h < 300): continue
                 img = await _news_download_image(u, referer="https://commons.wikimedia.org/")
@@ -2250,6 +2312,7 @@ async def news_collect(topic, want=NEWS_PER_TOPIC):
                     ib = await _news_download_image(c, referer=pu)
                     if ib: break
         if not ib: ib = await _stock_image(topic)
+        if not ib: ib = _topic_placeholder(topic)
         fb = None if ib else await _news_fallback_photo(topic)
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("INSERT OR IGNORE INTO news_seen (guid, topic, created_at) VALUES (?,?,?)",
