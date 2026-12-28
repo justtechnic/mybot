@@ -111,7 +111,7 @@ def ad_type_label(v): return AD_TYPE_LABELS.get(str(v or "").strip().lower(), "�
 
 NEWS_CHANNEL = _env("NEWS_CHANNEL", "@JustNovelty")
 NEWS_INTERVAL = int(_env("NEWS_INTERVAL", "3600") or "3600")
-NEWS_PER_TOPIC = 1; NEWS_MAX_PENDING = 12; NEWS_SUMMARY_MAX = 300; NEWS_TITLE_MAX = 200
+NEWS_PER_TOPIC = 1; NEWS_MAX_PENDING = 12; NEWS_SUMMARY_MAX = 500; NEWS_TITLE_MAX = 200
 NEWS_IMG_MAX = 4*1024*1024; NEWS_HTTP_TIMEOUT = 20; NEWS_COMMON_TAG = "#Новости"
 NEWS_BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
                    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
@@ -2572,7 +2572,8 @@ async def _news_download_image(url, referer=None):
     if data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or (data[:4] == b"RIFF" and data[8:12] == b"WEBP") or data[:6] in (b"GIF87a", b"GIF89a"): return data
     return None
 async def _stock_image(topic):
-    for kw in ("гаджет","смартфон","ноутбук","мода","одежда","fashion","искусство","картина","музей","наука","космос","природа"):
+    kws = TOPIC_IMAGE_KEYWORDS.get(topic, ["гаджет","мода","искусство","наука"])
+    for kw in kws:
         try:
             api = ("https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch="
                    f"{quote(kw)}&gsrlimit=3&gsrnamespace=6&prop=imageinfo&iiprop=url&format=json")
@@ -2616,17 +2617,28 @@ async def news_collect(topic, want=NEWS_PER_TOPIC):
         except Exception as e: log(f"feed {u}:", e); continue
         try: root = ET.fromstring(raw)
         except Exception: continue
-        for it in root.iter("item"):
+                for it in root.iter("item"):
             ti = re.sub(r"(?s)<[^>]+>", " ", _htmlmod.unescape(it.findtext("title") or "")).strip()
             lk = (it.findtext("link") or "").strip()
             if not ti or not lk: continue
-            blob = (ti + " " + re.sub(r"(?s)<[^>]+>", " ", _htmlmod.unescape(it.findtext("description") or ""))).lower()
+            desc_raw = it.findtext("description") or it.findtext("content:encoded", namespaces=NEWS_NS) or ""
+            desc = re.sub(r"(?s)<[^>]+>", " ", _htmlmod.unescape(desc_raw)).strip()
+            blob = (ti + " " + desc).lower()
             if any(w in blob for w in NEWS_BLOCK_WORDS): continue
             gd = (it.findtext("guid") or lk or ti).strip()
             if gd in seen: continue
             nm = re.sub(r"[^\w]+", "", ti.lower())[:80]
             if nm in st: continue
-            st.add(nm); pool.append({"title": ti[:NEWS_TITLE_MAX], "summary": blob[:NEWS_SUMMARY_MAX], "url": lk, "source": urlparse(lk).netloc.replace("www.",""), "guid": gd, "img": ""})
+            img = ""
+            en = it.find("enclosure")
+            if en is not None and (en.get("type") or "").startswith("image"):
+                img = en.get("url") or ""
+            if not img:
+                for tg in ("media:content", "media:thumbnail"):
+                    el = it.find(tg, NEWS_NS)
+                    if el is not None and el.get("url"):
+                        img = el.get("url"); break
+            st.add(nm); pool.append({"title": ti[:NEWS_TITLE_MAX], "summary": desc[:NEWS_SUMMARY_MAX], "url": lk, "source": urlparse(lk).netloc.replace("www.",""), "guid": gd, "img": img})
     pool.sort(key=lambda x: x.get("guid", ""))
     picked = []
     for it in pool[:want]:
