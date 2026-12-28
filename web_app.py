@@ -1,4 +1,4 @@
-# ============ web_app.py — финальная версия ============
+# ============ web_app.py v4 — кабинет JustTrade ============
 import os, json, time, hmac, hashlib, secrets, html
 from datetime import datetime, timedelta
 import aiosqlite
@@ -46,7 +46,6 @@ form.inline{display:inline}
 .cin input{flex:1}
 .err{background:rgba(255,77,94,.15);border:1px solid rgba(255,77,94,.4);color:#ffc9ce;border-radius:12px;padding:10px 13px;margin-bottom:11px;font-size:14px}
 .okb{background:rgba(61,220,151,.15);border:1px solid rgba(61,220,151,.4);color:#b9f5da;border-radius:12px;padding:10px 13px;margin-bottom:11px;font-size:14px}
-.tgbtn{display:flex;justify-content:center;padding:22px 0}
 .rev{border-left:3px solid #5ab0ff;padding:8px 12px;margin-bottom:9px;background:rgba(255,255,255,.04);border-radius:0 12px 12px 0}
 *{scrollbar-width:thin;scrollbar-color:#5ab0ff #0a1430}
 ::-webkit-scrollbar{width:10px}::-webkit-scrollbar-track{background:#0a1430}
@@ -65,6 +64,36 @@ def _now():
 def _base(request):
     env = (os.getenv("SITE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
     return env or str(request.url.origin())
+
+
+def page(title, body, user=None, tab=""):
+    if user:
+        items = [("overview", "Обзор"), ("lots", "Объявления"), ("chats", "Чаты"), ("fav", "Избранное"),
+                 ("subs", "Подписки"), ("balance", "Баланс"), ("reviews", "Отзывы"), ("ref", "Друзья"), ("settings", "Настройки")]
+        tabs = "<div class='tabs'>" + "".join(
+            f"<a href='/me?tab={k}' class='{'on' if tab == k else ''}'>{n}</a>" for k, n in items) + \
+            "<a href='/new'>＋ Разместить</a><a href='/'>Витрина</a><a href='/logout'>Выйти</a></div>"
+    else:
+        tabs = "<div class='tabs'><a href='/'>← Витрина</a><a href='/login'>Войти</a></div>"
+    return ("<!doctype html><html lang='ru'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'><meta name='robots' content='noindex,nofollow'>"
+            f"<title>{_e(title)} — JustTrade</title><link rel='icon' href='/logo-mark'><style>{PAGE_CSS}</style>"
+            f"</head><body><div class='app'>{tabs}{body}</div></body></html>")
+
+
+def safe_handler(fn):
+    async def wrapper(request):
+        try:
+            return await fn(request)
+        except web.HTTPException:
+            raise
+        except Exception as e:
+            return web.Response(
+                text=page("Ошибка", f"<div class='err'>Внутренняя ошибка: {_e(str(e))}</div>"
+                          "<div class='row'><a class='btn ghost' href='/'>На витрину</a>"
+                          "<a class='btn ghost' href='/login'>Войти</a></div>"),
+                content_type="text/html", charset="utf-8", status=200)
+    return wrapper
 
 
 async def init_web_db(db_path):
@@ -86,9 +115,15 @@ async def init_web_db(db_path):
 
 
 async def get_site_photos(db_path, owner, owner_id):
-    async with aiosqlite.connect(db_path) as db:
-        async with db.execute("SELECT data, mime FROM site_photos WHERE owner=? AND owner_id=? ORDER BY idx", (owner, owner_id)) as c:
-            return [(bytes(r[0]), r[1]) for r in await c.fetchall()]
+    try:
+        async with aiosqlite.connect(db_path) as db:
+            async with db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='site_photos'") as c:
+                if not await c.fetchone():
+                    return []
+            async with db.execute("SELECT data, mime FROM site_photos WHERE owner=? AND owner_id=? ORDER BY idx", (owner, owner_id)) as c:
+                return [(bytes(r[0]), r[1]) for r in await c.fetchall()]
+    except Exception:
+        return []
 
 
 def _secret(bot):
@@ -119,31 +154,18 @@ async def current_user(app, request):
     token = request.cookies.get("jt_sid")
     if not token:
         return None
-    async with aiosqlite.connect(app["web_db"]) as db:
-        async with db.execute("SELECT user_id, expires_at FROM web_sessions WHERE token=?", (token,)) as c:
-            r = await c.fetchone()
-    return r[0] if r and r[1] >= _now() else None
+    try:
+        async with aiosqlite.connect(app["web_db"]) as db:
+            async with db.execute("SELECT user_id, expires_at FROM web_sessions WHERE token=?", (token,)) as c:
+                r = await c.fetchone()
+        return r[0] if r and r[1] >= _now() else None
+    except Exception:
+        return None
 
 
 async def bot_link(app, param=""):
     me = await app["web_bot"].get_me()
     return f"https://t.me/{me.username}" + (f"?start={param}" if param else "")
-
-
-def page(title, body, user=None, tab=""):
-    tabs = ""
-    if user:
-        items = [("overview", "Обзор"), ("lots", "Объявления"), ("chats", "Чаты"), ("fav", "Избранное"),
-                 ("subs", "Подписки"), ("balance", "Баланс"), ("reviews", "Отзывы"), ("ref", "Друзья"), ("settings", "Настройки")]
-        tabs = "<div class='tabs'>" + "".join(
-            f"<a href='/me?tab={k}' class='{'on' if tab == k else ''}'>{n}</a>" for k, n in items) + \
-            "<a href='/new'>＋ Разместить</a><a href='/'>Витрина</a><a href='/logout'>Выйти</a></div>"
-    else:
-        tabs = "<div class='tabs'><a href='/'>← Витрина</a><a href='/login'>Войти</a></div>"
-    return ("<!doctype html><html lang='ru'><head><meta charset='utf-8'>"
-            "<meta name='viewport' content='width=device-width,initial-scale=1'><meta name='robots' content='noindex,nofollow'>"
-            f"<title>{_e(title)} — JustTrade</title><link rel='icon' href='/logo-mark'><style>{PAGE_CSS}</style>"
-            f"</head><body><div class='app'>{tabs}{body}</div></body></html>")
 
 
 async def bal(app, uid):
@@ -172,31 +194,26 @@ async def ledger(app, uid):
             return await c.fetchall()
 
 
+@safe_handler
 async def r_login(request):
     app = request.app
     if await current_user(app, request):
         raise web.HTTPFound("/me")
-    bot = app["web_bot"]
-    bot_username = bot.username
+    me = await app["web_bot"].get_me()
     reason = request.query.get("reason", "")
-    notice = ""
-    if reason == "required":
-        notice = "<div class='okb'>Для публикации объявлений нужно авторизоваться через Telegram.</div>"
-    body = (notice + "<div class='card'>"
-            "<h2>Вход через Telegram</h2>"
-            "<p class='mut'>Для публикации объявлений нужна авторизация через Telegram-бот.</p>"
+    notice = "<div class='okb'>Для публикации объявлений нужно авторизоваться через Telegram.</div>" if reason == "required" else ""
+    body = (notice + "<div class='card'><h2>Вход через Telegram</h2>"
+            "<p class='mut'>Авторизация идёт через бота — без паролей и отдельных аккаунтов.</p>"
             "<ol style='color:#c6d6f5;padding-left:20px;margin:16px 0'>"
-            "<li>Откройте бота <a href='https://t.me/" + _e(bot_username) + "' target='_blank'>@" + _e(bot_username) + "</a></li>"
-            "<li>Нажмите кнопку «Войти на сайт» или отправьте /start web_login</li>"
-            "<li>Нажмите «✅ Подтвердить вход» в сообщении бота</li>"
-            "<li>Вы автоматически войдёте в кабинет</li>"
-            "</ol>"
-            f"<div class='row'><a class='btn' href='https://t.me/{_e(bot_username)}?start=web_login'>✈️ Открыть бота</a>"
-            "<a class='btn ghost' href='/'>На главную</a></div>"
-            "</div>")
+            "<li>Нажмите «Открыть бота» — придёт сообщение с кнопкой входа.</li>"
+            "<li>Нажмите «✅ Войти на сайт» в сообщении бота.</li>"
+            "<li>Вы автоматически окажетесь в кабинете.</li></ol>"
+            f"<div class='row'><a class='btn' href='https://t.me/{_e(me.username)}?start=web_login'>✈️ Открыть бота</a>"
+            "<a class='btn ghost' href='/'>На главную</a></div></div>")
     return web.Response(text=page("Вход", body), content_type="text/html", charset="utf-8")
 
 
+@safe_handler
 async def r_tg_auth(request):
     app = request.app
     data = verify_tg(app["web_bot"], dict(request.query))
@@ -212,12 +229,11 @@ async def r_tg_auth(request):
         token = secrets.token_urlsafe(24)
         exp = (datetime.utcnow() + timedelta(minutes=15)).isoformat()
         async with aiosqlite.connect(app["web_db"]) as db:
-            await db.execute("INSERT OR REPLACE INTO web_pending (token, user_id, status, created_at, expires_at) VALUES (?, ?, 'NEW', ?, ?)", (token, uid, _now(), exp))
+            await db.execute("INSERT OR REPLACE INTO web_pending (token, user_id, status, created_at, expires_at) VALUES (?,?,'NEW',?,?)", (token, uid, _now(), exp))
             await db.commit()
         link = await bot_link(app, "web_" + token)
         body = ("<div class='card'><h2>Нужно подтверждение в Telegram</h2>"
-                "<p class='mut'>1. Нажмите кнопку — откроется бот с запросом «Регистрация на сайте».<br>"
-                "2. Нажмите «✅ Разрешить вход на сайт».<br>3. Бот пришлёт одноразовую ссылку — по ней вы войдёте.</p>"
+                "<p class='mut'>1. Нажмите кнопку — откроется бот с запросом.<br>2. Нажмите «✅ Разрешить вход на сайт».<br>3. Бот пришлёт одноразовую ссылку.</p>"
                 f"<div class='row'><a class='btn' href='{link}'>✈️ Подтвердить в боте</a>"
                 "<a class='btn ghost' href='/login'>Мне уже прислали ссылку</a></div></div>")
         return web.Response(text=page("Подтверждение", body), status=403, content_type="text/html", charset="utf-8")
@@ -229,6 +245,7 @@ async def r_tg_auth(request):
     resp = web.HTTPFound("/me"); _set_cookie(resp, token); raise resp
 
 
+@safe_handler
 async def r_webenter(request):
     app = request.app
     token = request.match_info["token"]
@@ -237,7 +254,8 @@ async def r_webenter(request):
         async with db.execute("SELECT * FROM web_pending WHERE token=?", (token,)) as c:
             row = await c.fetchone()
         if not row or row["status"] != "ALLOWED" or row["expires_at"] < _now():
-            return web.Response(text=page("Ошибка", "<div class='err'>Ссылка недействительна или устарела. Запросите новую в боте.</div>"),
+            return web.Response(text=page("Ошибка", "<div class='err'>Ссылка недействительна или устарела. Запросите новую в боте.</div>"
+                                          "<div class='row'><a class='btn' href='/login'>Войти</a></div>"),
                                 status=403, content_type="text/html", charset="utf-8")
         await db.execute("UPDATE web_pending SET status='USED' WHERE token=?", (token,))
         st = secrets.token_urlsafe(32)
@@ -247,6 +265,7 @@ async def r_webenter(request):
     resp = web.HTTPFound("/me"); _set_cookie(resp, st); raise resp
 
 
+@safe_handler
 async def r_logout(request):
     t = request.cookies.get("jt_sid")
     if t:
@@ -255,6 +274,7 @@ async def r_logout(request):
     resp = web.HTTPFound("/"); resp.del_cookie("jt_sid", path="/"); raise resp
 
 
+@safe_handler
 async def r_webrevoke(request):
     app = request.app
     uid = await current_user(app, request)
@@ -273,14 +293,14 @@ async def _my_lots(app, uid):
             return await c.fetchall()
 
 
-def _lot_row(app, l, uid):
+def _lot_row(l):
     st = l["status"]
     pill = {"ACTIVE": ("ok", "активно"), "RESERVED": ("wait", "резерв"), "SOLD": ("sold", "продано"),
             "PENDING_MODERATION": ("wait", "модерация"), "REJECTED": ("sold", "отклонено")}.get(st, ("wait", st))
     img = f"/sitephoto/listing/{l['id']}/0"
     top = " <span class='pill top'>🔥 ТОП</span>" if l["is_promoted"] else ""
-    a = [f"<span class='pill {pill[0]}'>{pill[1]}</span>{top}"]
-    a.append(f"<a class='btn sm ghost' href='/lot/{l['id']}'>Открыть</a>")
+    a = [f"<span class='pill {pill[0]}'>{pill[1]}</span>{top}",
+         f"<a class='btn sm ghost' href='/lot/{l['id']}'>Открыть</a>"]
     if st in ("ACTIVE", "RESERVED"):
         a.append(f"<a class='btn sm ghost' href='/edit/{l['id']}'>✏️</a>")
         a.append(f"<a class='btn sm ghost' href='/stats/{l['id']}'>📊</a>")
@@ -296,6 +316,9 @@ def _lot_row(app, l, uid):
     return (f"<div class='lot'><img src='{img}' alt='' onerror=\"this.style.display='none'\"><div class='t'><b>{_e(l['model'])}</b>"
             f"<span class='mut'>{_e(l['price'])} ₽ · {_e(l['city'] or '—')} · #{l['id']}</span></div>"
             f"<div class='acts'>{''.join(a)}</div></div>")
+
+
+@safe_handler
 async def r_me(request):
     app = request.app
     uid = await current_user(app, request)
@@ -317,10 +340,10 @@ async def r_me(request):
                 f"<div class='row'><a class='btn' href='/new'>＋ Разместить</a>"
                 f"<a class='btn ghost' href='/me?tab=balance'>Пополнить баланс</a>"
                 f"<a class='btn ghost' href='/me?tab=chats'>Открыть чаты</a></div></div>"
-                f"<div class='card'><h2>Последние объявления</h2>{''.join(_lot_row(app, l, uid) for l in lots[:5]) or '<p class=mut>Пока пусто.</p>'}</div>")
+                f"<div class='card'><h2>Последние объявления</h2>{''.join(_lot_row(l) for l in lots[:5]) or '<p class=mut>Пока пусто.</p>'}</div>")
     elif tab == "lots":
         lots = await _my_lots(app, uid)
-        body = f"<div class='card'><h2>Мои объявления</h2>{''.join(_lot_row(app, l, uid) for l in lots) or '<p class=mut>Пока пусто.</p>'}</div>"
+        body = f"<div class='card'><h2>Мои объявления</h2>{''.join(_lot_row(l) for l in lots) or '<p class=mut>Пока пусто.</p>'}</div>"
     elif tab == "chats":
         async with aiosqlite.connect(app["web_db"]) as db:
             db.row_factory = aiosqlite.Row
@@ -355,7 +378,7 @@ async def r_me(request):
                        f"<b style='color:{'#7ff0c0' if r['delta'] > 0 else '#ffb3bb'}'>{r['delta']:+d}</b></div>" for r in lg)
         link = await bot_link(app, "pkg")
         body = (f"<div class='card'><h2>Баланс постов</h2><p class='big'>{b}</p>"
-                "<p class='mut'>Баланс тратится на сайте: публикация на 7 дней, продление, перевыставка, закреп в топе.</p>"
+                "<p class='mut'>Баланс тратится на сайте: публикация на 7 дней, продление, перевыставка, закреп в топе. Пополнение — только в боте.</p>"
                 f"<div class='row'><a class='btn' href='{link}'>💳 Пополнить в Telegram</a></div></div>"
                 f"<div class='card'><h2>История списаний на сайте</h2>{rows or '<p class=mut>Пока пусто.</p>'}</div>")
     elif tab == "reviews":
@@ -390,6 +413,7 @@ async def r_me(request):
     return web.Response(text=page("Кабинет", body, user=uid, tab=tab), content_type="text/html", charset="utf-8")
 
 
+@safe_handler
 async def r_act(request):
     app = request.app
     uid = await current_user(app, request)
@@ -399,11 +423,10 @@ async def r_act(request):
     lid = int(form.get("lid", 0) or 0)
     msg, err = "", ""
 
-    async def lot(status_in=None):
+    async def lot():
         async with aiosqlite.connect(app["web_db"]) as db:
             db.row_factory = aiosqlite.Row
-            q = "SELECT * FROM listings WHERE id=? AND user_id=?"
-            async with db.execute(q, (lid, uid)) as c:
+            async with db.execute("SELECT * FROM listings WHERE id=? AND user_id=?", (lid, uid)) as c:
                 return await c.fetchone()
 
     if act in ("reserve", "unreserve", "remove", "renew", "relist", "promote"):
@@ -432,7 +455,7 @@ async def r_act(request):
                     await db.execute("UPDATE listings SET status='ACTIVE', is_trial=0, expires_at=?, reserved_until=NULL, full_caption=? WHERE id=?", (ne, cap, lid)); await db.commit()
                 msg = "✅ Готово, списан 1 пост."
             else:
-                err = "Не хватает постов на балансе."
+                err = "Не хватает постов на балансе. Пополните в Telegram."
         elif act == "promote" and l["status"] == "ACTIVE" and not l["is_promoted"]:
             if await spend(app, uid, f"Закреп #{lid}"):
                 until = (datetime.utcnow() + timedelta(days=7)).isoformat()
@@ -441,7 +464,7 @@ async def r_act(request):
                     await db.execute("UPDATE listings SET is_promoted=1, promoted_until=?, full_caption=? WHERE id=?", (until, cap, lid)); await db.commit()
                 await app["web_pin"](dict(l)); msg = "🚀 В топе на 7 дней, списан 1 пост."
             else:
-                err = "Не хватает постов на балансе."
+                err = "Не хватает постов на балансе. Пополните в Telegram."
     elif act == "favdel" and lid:
         async with aiosqlite.connect(app["web_db"]) as db:
             await db.execute("DELETE FROM favorites WHERE user_id=? AND listing_id=?", (uid, lid)); await db.commit()
@@ -501,6 +524,7 @@ async def r_act(request):
     return web.Response(text=page("Готово", body, user=uid), content_type="text/html", charset="utf-8")
 
 
+@safe_handler
 async def r_edit(request):
     app = request.app
     uid = await current_user(app, request)
@@ -522,6 +546,7 @@ async def r_edit(request):
     return web.Response(text=page("Редактирование", body, user=uid), content_type="text/html", charset="utf-8")
 
 
+@safe_handler
 async def r_stats(request):
     app = request.app
     uid = await current_user(app, request)
@@ -544,6 +569,7 @@ async def r_stats(request):
     return web.Response(text=page("Статистика", body, user=uid), content_type="text/html", charset="utf-8")
 
 
+@safe_handler
 async def r_schats(request):
     app = request.app
     uid = await current_user(app, request)
@@ -609,6 +635,7 @@ async def send_moderation_card(app, listing_id, uid, note=""):
         pass
 
 
+@safe_handler
 async def r_new_get(request):
     app = request.app
     uid = await current_user(app, request)
@@ -619,10 +646,11 @@ async def r_new_get(request):
                         content_type="text/html", charset="utf-8")
 
 
+@safe_handler
 async def r_new_post(request):
     app = request.app
     uid = await current_user(app, request)
-    if not uid: raise web.HTTPFound("/login")
+    if not uid: raise web.HTTPFound("/login?reason=required")
     form = await request.post()
     photos = []
     for f in form.getall("photos", []):
@@ -669,6 +697,7 @@ async def r_new_post(request):
                         content_type="text/html", charset="utf-8")
 
 
+@safe_handler
 async def r_sitephoto(request):
     ph = await get_site_photos(request.app["web_db"], request.match_info["owner"], int(request.match_info["oid"]))
     i = int(request.match_info["idx"])
@@ -692,10 +721,11 @@ async def _chat_for(app, lid, buyer_id):
         return cid, l
 
 
+@safe_handler
 async def r_chat(request):
     app = request.app
     uid = await current_user(app, request)
-    if not uid: raise web.HTTPFound("/login")
+    if not uid: raise web.HTTPFound("/login?reason=required")
     lid = int(request.match_info["lid"])
     cid, l = await _chat_for(app, lid, uid)
     if not cid or l["user_id"] == uid: raise web.HTTPFound(f"/lot/{lid}")
@@ -711,6 +741,7 @@ async def r_chat(request):
     return web.Response(text=page("Чат", body, user=uid), content_type="text/html", charset="utf-8")
 
 
+@safe_handler
 async def r_chat_poll(request):
     app = request.app
     uid = await current_user(app, request)
@@ -725,6 +756,7 @@ async def r_chat_poll(request):
     return web.json_response({"items": [dict(r) for r in rows], "last": rows[-1]["id"] if rows else since})
 
 
+@safe_handler
 async def r_chat_send(request):
     app = request.app
     uid = await current_user(app, request)
