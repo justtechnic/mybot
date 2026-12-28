@@ -77,7 +77,7 @@ SECTION_BUTTONS = [("electronics", "📱 Электроника"), ("clothes", "
 CATEGORY_CODES = {
     "Электроника": [("phone","Телефон","📱 Телефон"),("tablet","Планшет","📲 Планшет"),
         ("laptop","Ноутбук","💻 Ноутбук"),("audio","Аудио","🎧 Аудио"),
-        ("parts","Запчасти/лот","🧩 Запчасти/лот"),("services","Услуги","🔨 Услуги"),("other","Прочее","🎮 Прочее")],
+        ("parts","Запчасти/лот","🧩 Запчасти/лот"),("services","Услуги","🔨 Услуги"),("other","Прочее","🧺 Прочее")],
     "Одежда": [("outer","Верхняя одежда","Верхняя одежда"),
         ("shoulder","Плечевые и поясные изделия","Плечевые и поясные изделия"),
         ("head","Головные уборы и аксессуары","Головные уборы и аксессуары"),
@@ -136,8 +136,7 @@ TOPIC_IMAGE_KEYWORDS = {
     "tech":["смартфон","ноутбук","компьютер клавиатура","процессор микросхема","наушники","электроника"],
     "fashion":["платье","пальто","костюм","модный показ","fashion model","одежда бутик","туфли","сумка кожа"],
     "art":["картина маслом","скульптура мрамор","галерея искусств","выставка картина","музей живопись","фреска"],
-    "world":["космос галактика","телескоп звезды","археология раскопки","лаборатория ученый","динозавр скелет","океан глубина"]
-}
+    "world":["космос галактика","телескоп звезды","археология раскопки","лаборатория ученый","динозавр скелет","океан глубина"]}
 NEWS_BLOCK_WORDS = ("политик","выборы","кандидат","президент","парламент","депутат","госдум","кремл","санкц",
     "война","войны","военн","боевы","обстрел","фронт","нато","теракт","переворот","митинг","протест",
     "министр","правительств","премьер","election","president","parliament","sanctions","military","missile","troops","nato","coup")
@@ -332,7 +331,7 @@ def build_post_text(ad, status="АКТУАЛЬНО", author_tag=None, author_id=
     tags = " ".join(t for t in (hashtag(get_section(ad)), hashtag(row_get(ad,"category")), hashtag(subcat)) if t)
     head = f"{header}\n{tags}\n{hashtag(city)}\n\n{kind}\n\n📦 {model}\n\n"
     if size_val and size_val != "—": head += f"{size_label(get_section(ad))}: {size_val}\n\n"
-    tail = f"\n\n🇷🇺{city}\n💸{price}\n🚛{delivery}\n\n🥷🏻"
+    tail = f"\n\n🇷{city}\n💸{price}\n🚛{delivery}\n\n🥷🏻"
     site = _site_base()
     link_txt = "\n🌐 Витрина объявления"
     link = f'\n🌐 <a href="{site}/lot/{row_get(ad,"id","")}">Витрина объявления</a>' if site else ""
@@ -677,7 +676,7 @@ def promote_pay_kb(bal=0):
 SECTION_PROMPT = ("Выберите раздел:\n📱 Электроника — телефоны, планшеты, ноутбуки, аудио, запчасти, услуги\n"
     "👕 Одежда — верхняя одежда, плечевые и поясные изделия, головные уборы и аксессуары\n"
     "🎨 Искусство — живопись, фигурки, книги, ручная работа")
-ELECTRONICS_PROMPT = "Выберите тип устройства:\n📱 Телефон\n📲 Планшет\n💻 Ноутбук\n🎧 Аудио\n🧩 Запчасти/лот\n🔨 Услуги\n🎮 Прочее"
+ELECTRONICS_PROMPT = "Выберите тип устройства:\n📱 Телефон\n📲 Планшет\n💻 Ноутбук\n🎧 Аудио\n🧩 Запчасти/лот\n🔨 Услуги\n Прочее"
 PHOTOS_PROMPT = ("📸Фотографии\nПокажите фото товара. Фото обязательно! До 10 штук.\n"
     "Фото должны быть настоящими, а не из интернета.\nКак отправили всё — нажмите «✅ Готово!»")
 FORM_INTRO = ("Нужно выбрать, что ты хочешь сделать с товаром.\nДалее: раздел, тип, описание, цена, город, доставка, фото.\nОтмена: /cancel")
@@ -890,14 +889,11 @@ async def cmd_start(m, state):
             await db.commit()
         base = _site_base()
         link = f"{base}/webenter/{token}"
-        await m.answer(
-            "🌐 Вход на сайт JustTrade\n\n"
-            f"Одноразовая ссылка (действует 10 минут):\n{link}\n\n"
-            "После перехода вы автоматически войдёте в кабинет.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="✅ Войти на сайт", url=link)]
-            ])
-        )
+        await m.answer("🌐 Вход на сайт JustTrade\n\n"
+                       f"Одноразовая ссылка (действует 10 минут):\n{link}\n\n"
+                       "После перехода вы автоматически войдёте в кабинет.",
+                       reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                           [InlineKeyboardButton(text="✅ Войти на сайт", url=link)]]))
         return
     if len(a0) > 1 and a0[1].startswith("web_"):
         tok = a0[1][4:]
@@ -1459,9 +1455,7 @@ async def cb_category(cb, state):
 async def cb_subcat_custom(cb, state):
     await state.set_state(AdForm.entering_custom_subcategory)
     d = await state.get_data()
-    await safe_edit_or_caption(cb.message,
-        f"{form_label(d)}, 🧺Прочее\nНапишите, что это за вещь.\nНапример: «Чехол для ноутбука», «Ваза», «Кроссовки».\nДо 60 символов.",
-        step_kb("back_to_subcategory"))
+    await safe_edit_or_caption(cb.message, f"{form_label(d)}, 🧺Прочее\nНапишите, что это за вещь (до 60 символов).", step_kb("back_to_subcategory"))
     await safe_answer(cb)
 @dp.message(AdForm.entering_custom_subcategory, TextAnswer())
 async def process_custom_subcategory(m, state):
@@ -1620,7 +1614,7 @@ async def photos_done(cb, state):
     tags = " ".join(t for t in (hashtag(s), hashtag(d.get("category")), hashtag(d.get("subcategory"))) if t)
     text = f"🔍Предпросмотр\n✅АКТУАЛЬНО✅\n{tags}\n{hashtag(d.get('city'))}\n\n{ad_type_label(d.get('ad_type'))}\n📦 {d['model']}\n"
     if d.get("memory") and d["memory"] != "—": text += f"{size_label(s)}: {d['memory']}\n"
-    text += f"{d['description']}\n🇷🇺{d['city']}\n💸{d['price']}\n🚛{d['delivery']}\n🥷🏻{cb.from_user.first_name}"
+    text += f"{d['description']}\n🇷{d['city']}\n💸{d['price']}\n🚛{d['delivery']}\n🥷🏻{cb.from_user.first_name}"
     if tg_len(text) > MAX_CAPTION: await safe_answer(cb, "Описание длинное.", show_alert=True); return
     await state.set_state(AdForm.preview); kb = preview_kb()
     if len(ph) == 1: await cb.message.answer_photo(photo=ph[0], caption=text, reply_markup=kb)
@@ -1709,7 +1703,7 @@ async def notify_subscribers(row, fch, fmid):
                 seen.add(s["user_id"])
                 try:
                     msg = (f"🔔 Подписка «{escape_html(s['keyword'])}»:\n🗂 {escape_html(get_section(row))}\n📦 {escape_html(row_get(row,'model','—'))}\n"
-                           f"💸 {escape_html(row_get(row,'price','—'))} руб.\n🇷🇺 {escape_html(row_get(row,'city','—'))}\n")
+                           f"💸 {escape_html(row_get(row,'price','—'))} руб.\n🇷 {escape_html(row_get(row,'city','—'))}\n")
                     if fch and fmid: msg += f"\n🔗 <a href='https://t.me/{str(fch).lstrip('@')}/{fmid}'>В канале</a>"
                     await bot.send_message(s["user_id"], msg, parse_mode="HTML")
                 except Exception as e: log(f"notify {s['user_id']}:", e)
@@ -2260,8 +2254,7 @@ async def news_collect(topic, want=NEWS_PER_TOPIC):
         try:
             raw, _, _ = await _news_http(u)
         except Exception as e:
-            log(f"feed {u}:", e)
-            continue
+            log(f"feed {u}:", e); continue
         try:
             root = ET.fromstring(raw)
         except Exception:
@@ -2295,22 +2288,25 @@ async def news_collect(topic, want=NEWS_PER_TOPIC):
                     el = it.find(tg, NEWS_NS)
                     if el is not None and el.get("url"):
                         img = el.get("url"); break
+            if not img:
+                mm = re.search(r'<img[^>]+src=["\']([^"\']+)["\']', desc_raw or "", re.I)
+                if mm: img = _htmlmod.unescape(mm.group(1))
             st.add(nm)
             pool.append({"title": ti[:NEWS_TITLE_MAX], "summary": desc[:NEWS_SUMMARY_MAX], "url": lk,
-                         "source": urlparse(lk).netloc.replace("www.",""), "guid": gd, "img": img})
-    pool.sort(key=lambda x: x.get("guid", ""))
+                         "source": urlparse(lk).netloc.replace("www.", ""), "guid": gd, "img": img,
+                         "dt": _news_dt(it.findtext("pubDate") or "")})
+    pool.sort(key=lambda x: (bool(x.get("img")), "news.google.com" not in x["url"], x["dt"]), reverse=True)
     picked = []
-    for it in pool[:want * 6]:
+    for it in pool[:want * 8]:
         if len(picked) >= want: break
         pu = await _news_resolve_url(it["url"])
         ib = None
-        if "news.google.com" not in pu:
-            if it.get("img"):
-                ib = await _news_download_image(it["img"], referer=pu)
-            if not ib:
-                for c in (await _news_article_images(pu))[:6]:
-                    ib = await _news_download_image(c, referer=pu)
-                    if ib: break
+        if it.get("img"):
+            ib = await _news_download_image(it["img"], referer=pu)
+        if not ib and "news.google.com" not in pu:
+            for c in (await _news_article_images(pu))[:6]:
+                ib = await _news_download_image(c, referer=pu)
+                if ib: break
         if not ib: ib = await _stock_image(topic)
         if not ib: ib = _topic_placeholder(topic)
         fb = None if ib else await _news_fallback_photo(topic)
@@ -2475,6 +2471,75 @@ async def cb_nphdel(cb):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("DELETE FROM news_photos WHERE id=?", (pid,)); await db.commit()
     await safe_answer(cb, "Удалено")
+@dp.message(Command("news_pending"))
+async def cmd_news_pending(m):
+    if m.from_user.id != ADMIN_ID: return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM news_drafts WHERE status='PENDING' ORDER BY id") as c:
+            rows = await c.fetchall()
+    if not rows:
+        await m.answer("📰 Ожидающих черновиков нет."); return
+    await m.answer(f"📰 Ожидают решения: {len(rows)}. Пересылаю карточки…")
+    n = 0
+    for row in rows:
+        did = row["id"]; topic = row["topic"]
+        cap = news_caption(row, True); kb = news_kb(did, topic)
+        try:
+            if row_get(row, "image_file_id"):
+                msg = await bot.send_photo(ADMIN_ID, photo=row["image_file_id"], caption=cap, parse_mode="HTML", reply_markup=kb)
+            else:
+                msg = await bot.send_message(ADMIN_ID, cap, parse_mode="HTML", reply_markup=kb)
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute("UPDATE news_drafts SET admin_message_id=? WHERE id=?", (msg.message_id, did)); await db.commit()
+            n += 1; await asyncio.sleep(0.4)
+        except Exception as e:
+            log("news_pending resend:", e)
+    await m.answer(f"✅ Переслано карточек: {n}/{len(rows)}. Решайте кнопками ✅ / ❌.")
+@dp.message(Command("news_reset"))
+async def cmd_news_reset(m):
+    if m.from_user.id != ADMIN_ID: return
+    parts = (m.text or "").split(maxsplit=1)
+    mode = parts[1].strip().lower() if len(parts) > 1 else ""
+    if mode not in ("seen", "rejected", "all"):
+        async with aiosqlite.connect(DB_PATH) as db:
+            async def cnt(q):
+                async with db.execute(q) as c: return (await c.fetchone())[0]
+            seen = await cnt("SELECT COUNT(*) FROM news_seen")
+            rej = await cnt("SELECT COUNT(*) FROM news_drafts WHERE status='REJECTED'")
+            pend = await cnt("SELECT COUNT(*) FROM news_drafts WHERE status='PENDING'")
+        await m.answer(f"📰 Сброс новостей\nВидено: {seen}\nОтклонено: {rej}\nОжидают: {pend}\n\n"
+                       "/news_reset seen — очистить память виденных\n"
+                       "/news_reset rejected — вернуть отклонённые черновики\n"
+                       "/news_reset all — оба действия")
+        return
+    rep = []
+    if mode in ("seen", "all"):
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute("DELETE FROM news_seen"); await db.commit()
+            rep.append(f"🧹 Память виденных очищена: {cur.rowcount}")
+    if mode in ("rejected", "all"):
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("SELECT * FROM news_drafts WHERE status='REJECTED' ORDER BY id") as c:
+                rows = await c.fetchall()
+            await db.execute("UPDATE news_drafts SET status='PENDING' WHERE status='REJECTED'"); await db.commit()
+        n = 0
+        for row in rows:
+            did = row["id"]; topic = row["topic"]
+            cap = news_caption(row, True); kb = news_kb(did, topic)
+            try:
+                if row_get(row, "image_file_id"):
+                    msg = await bot.send_photo(ADMIN_ID, photo=row["image_file_id"], caption=cap, parse_mode="HTML", reply_markup=kb)
+                else:
+                    msg = await bot.send_message(ADMIN_ID, cap, parse_mode="HTML", reply_markup=kb)
+                async with aiosqlite.connect(DB_PATH) as db:
+                    await db.execute("UPDATE news_drafts SET admin_message_id=? WHERE id=?", (msg.message_id, did)); await db.commit()
+                n += 1; await asyncio.sleep(0.4)
+            except Exception as e:
+                log("news_reset resend:", e)
+        rep.append(f"↩️ Возвращено черновиков: {n}")
+    await m.answer("\n".join(rep) + "\n\nТеперь /news соберёт свежие.")
 @dp.message(Command("news"))
 async def cmd_news(m):
     if m.from_user.id != ADMIN_ID: return
@@ -3563,6 +3628,7 @@ async def setup_bot_commands():
         BotCommand(command="addcols", description="🩹 Миграция БД"), BotCommand(command="addtables", description="🌐 Веб-таблицы"),
         BotCommand(command="ban", description="⛔ Бан"), BotCommand(command="unban", description="✅ Разбан"),
         BotCommand(command="balance", description="📦 Баланс"), BotCommand(command="news", description="📰 Новости"),
+        BotCommand(command="news_reset", description="♻️ Сброс новостей"), BotCommand(command="news_pending", description="🕓 Ожидающие новости"),
         BotCommand(command="news_on", description="🟢 Автосбор"), BotCommand(command="news_off", description="🔴 Стоп"),
         BotCommand(command="newsphoto", description="🖼 Фото"), BotCommand(command="news_stats", description="📈 Новости"),
         BotCommand(command="stats", description="📊 Статистика"), BotCommand(command="check_ads", description="📋 Объявления"),
