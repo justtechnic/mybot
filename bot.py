@@ -2118,23 +2118,27 @@ async def _news_download_image(url, referer=None):
     if data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or (data[:4] == b"RIFF" and data[8:12] == b"WEBP") or data[:6] in (b"GIF87a", b"GIF89a"): return data
     return None
 async def _stock_image(topic):
-    kws = TOPIC_IMAGE_KEYWORDS.get(topic, ["гаджет", "мода", "искусство", "наука"])
+    en = {"tech": ["smartphone", "laptop computer", "headphones", "circuit board"],
+          "fashion": ["dress fashion", "fashion show runway", "coat clothing", "handbag leather", "sneakers"],
+          "art": ["oil painting", "sculpture marble", "art gallery exhibition", "museum painting", "fresco"],
+          "world": ["galaxy stars", "telescope observatory", "archaeology excavation", "laboratory scientist", "dinosaur skeleton", "ocean wave"]}
+    kws = en.get(topic, []) + TOPIC_IMAGE_KEYWORDS.get(topic, [])
     for kw in kws:
         try:
             api = ("https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch="
-                   f"{quote(kw)}&gsrlimit=6&gsrnamespace=6&prop=imageinfo&iiprop=url|size&format=json")
-            data, _, _ = await _news_http(api, max_bytes=300_000)
+                   f"{quote(kw + ' filetype:bitmap')}&gsrlimit=8&gsrnamespace=6&prop=imageinfo&iiprop=url|size|mime&format=json")
+            data, _, _ = await _news_http(api, max_bytes=400_000)
             js = json.loads(data.decode("utf-8", "ignore"))
             pages = ((js.get("query") or {}).get("pages") or {})
-            for pg in sorted(pages.values(), key=lambda p: -(p.get("index", 0))):
+            for pg in pages.values():
                 ii = (pg.get("imageinfo") or [{}])[0]
-                u = ii.get("url") or ""
+                u = ii.get("url") or ""; mime = ii.get("mime") or ""
                 w, h = ii.get("width") or 0, ii.get("height") or 0
                 lw = u.lower()
-                if not lw.startswith("http"): continue
-                if lw.endswith((".svg", ".gif", ".tif")): continue
-                if any(b in lw for b in ("logo", "icon", "flag", "coat_of_arms", "emblem", "signature")): continue
-                if w and h and (w < 600 or h < 400): continue
+                if not u.startswith("http"): continue
+                if mime not in ("image/jpeg", "image/png", "image/webp"): continue
+                if any(b in lw for b in ("logo", "icon", "flag", "emblem", "signature", "map", "diagram", "chart")): continue
+                if w and h and (w < 400 or h < 300): continue
                 img = await _news_download_image(u, referer="https://commons.wikimedia.org/")
                 if img: return img
         except Exception:
@@ -2247,7 +2251,6 @@ async def news_collect(topic, want=NEWS_PER_TOPIC):
                     if ib: break
         if not ib: ib = await _stock_image(topic)
         fb = None if ib else await _news_fallback_photo(topic)
-        if not ib and not fb: continue
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("INSERT OR IGNORE INTO news_seen (guid, topic, created_at) VALUES (?,?,?)",
                              (it["guid"], topic, utc_now().isoformat())); await db.commit()
@@ -2266,9 +2269,12 @@ async def news_send_draft(topic, item):
         msg = await bot.send_photo(ADMIN_ID, photo=BufferedInputFile(item["bytes"], filename="news.jpg"),
                                    caption=cap, parse_mode="HTML", reply_markup=kb)
         fid = msg.photo[-1].file_id
-    else:
+    elif item.get("fallback"):
         msg = await bot.send_photo(ADMIN_ID, photo=item["fallback"], caption=cap, parse_mode="HTML", reply_markup=kb)
         fid = item["fallback"]
+    else:
+        msg = await bot.send_message(ADMIN_ID, cap + "\n\n⚠️ Фото не найдено. Можно опубликовать текстом или добавить своё через /newsphoto.", parse_mode="HTML", reply_markup=kb)
+        fid = None
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE news_drafts SET image_file_id=?, admin_message_id=? WHERE id=?",
                          (fid, msg.message_id, did)); await db.commit()
@@ -2308,8 +2314,13 @@ async def cb_news_ok(cb):
     except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
     row = await _news_get(did)
     if not row or row_get(row, "status") != "PENDING": await safe_answer(cb, "Недоступен.", show_alert=True); return
-    try: sent = await bot.send_photo(NEWS_CHANNEL, photo=row["image_file_id"], caption=news_caption(row, False), parse_mode="HTML")
-    except Exception as e: await safe_answer(cb, "Не опубликовано.", show_alert=True); return
+    try:
+        if row_get(row, "image_file_id"):
+            sent = await bot.send_photo(NEWS_CHANNEL, photo=row["image_file_id"], caption=news_caption(row, False), parse_mode="HTML")
+        else:
+            sent = await bot.send_message(NEWS_CHANNEL, news_caption(row, False), parse_mode="HTML")
+    except Exception as e:
+        await safe_answer(cb, "Не опубликовано.", show_alert=True); return
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE news_drafts SET status='PUBLISHED', channel_message_id=? WHERE id=?", (sent.message_id, did)); await db.commit()
     link = f"https://t.me/{NEWS_CHANNEL.lstrip('@')}/{sent.message_id}"; await audit(f"📰 #{did} → {link}")
@@ -2358,7 +2369,10 @@ async def news_edit_text(m, state):
                                        caption=news_caption(row, True), parse_mode="HTML", reply_markup=news_kb(did, row["topic"]))
         await m.answer("✅ Обновлён.")
     except Exception:
-        await bot.send_photo(ADMIN_ID, photo=row["image_file_id"], caption=news_caption(row, True), parse_mode="HTML", reply_markup=news_kb(did, row["topic"]))
+        if row_get(row, "image_file_id"):
+            await bot.send_photo(ADMIN_ID, photo=row["image_file_id"], caption=news_caption(row, True), parse_mode="HTML", reply_markup=news_kb(did, row["topic"]))
+        else:
+            await bot.send_message(ADMIN_ID, news_caption(row, True), parse_mode="HTML", reply_markup=news_kb(did, row["topic"]))
         await m.answer("✅ Выше.")
 def news_photo_kb():
     kb = [[InlineKeyboardButton(text=f"{c['icon']} {c['name']}", callback_data=f"nph_{t}")] for t, c in NEWS_TOPICS.items()]
