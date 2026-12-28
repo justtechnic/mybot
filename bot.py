@@ -129,10 +129,12 @@ NEWS_TOPICS = {
         "feeds":["https://naked-science.ru/feed","https://nplus1.ru/rss","https://techinsider.ru/rss/"],
         "queries":["научное открытие исследование","космос миссия телескоп","археология находка раскопки",
                    "медицина прорыв лечение","природа животные климат","спорт рекорд чемпионат"]}}
-TOPIC_IMAGE_KEYWORDS = {"tech":["гаджет","смартфон","ноутбук","техника"],
-    "fashion":["мода","одежда","fashion","коллекция"],
-    "art":["искусство","картина","музей","галерея"],
-    "world":["наука","космос","природа","открытие"]}
+TOPIC_IMAGE_KEYWORDS = {
+    "tech":["смартфон","ноутбук","компьютер клавиатура","процессор микросхема","наушники","электроника"],
+    "fashion":["платье","пальто","костюм","модный показ","fashion model","одежда бутик","туфли","сумка кожа"],
+    "art":["картина маслом","скульптура мрамор","галерея искусств","выставка картина","музей живопись","фреска"],
+    "world":["космос галактика","телескоп звезды","археология раскопки","лаборатория ученый","динозавр скелет","океан глубина"]
+}
 NEWS_BLOCK_WORDS = ("политик","выборы","кандидат","президент","парламент","депутат","госдум","кремл","санкц",
     "война","войны","военн","боевы","обстрел","фронт","нато","теракт","переворот","митинг","протест",
     "министр","правительств","премьер","election","president","parliament","sanctions","military","missile","troops","nato","coup")
@@ -2097,7 +2099,7 @@ def _news_img_candidates(html, base):
             if ps: add(ps[-1])
     return out
 async def _news_article_images(url):
-    try: raw, ct, fu = await _news_http(url, max_bytes=900_000)
+    try: raw, ct, fu = await _news_http(url, max_bytes=2_500_000)
     except Exception: return []
     return _news_img_candidates(raw.decode("utf-8", "ignore"), fu) if "html" in ct else []
 async def _news_download_image(url, referer=None):
@@ -2152,6 +2154,13 @@ def news_caption(row, preview=False):
     url = str(row_get(row, "url", "")).replace('"', "%22")
     src = escape_html(row_get(row, "source", "источник"))
     def build(sm):
+        # Страховка: убираем заголовок из summary, если он там продублировался
+        sm_clean = sm
+        ti_plain = _strip_tags(title).strip()
+        if ti_plain and len(ti_plain) > 10:
+            sm_plain = _strip_tags(sm).strip()
+            if sm_plain.lower().startswith(ti_plain.lower()):
+                sm = sm[len(ti_plain):].lstrip(" -—:–·\n\r").strip()
         body = f"{tags}\n{cfg.get('icon','📰')} {title}\n{sm}\n🔗 <a href=\"{escape_html(url)}\">Читать — {src}</a>"
         return (f"📰 Черновик · {cfg.get('name','')}\n{body}") if preview else body
     body = build(summary)
@@ -2189,6 +2198,19 @@ async def news_collect(topic, want=NEWS_PER_TOPIC):
             if not ti or not lk: continue
             desc_raw = it.findtext("description") or it.findtext("content:encoded", namespaces=NEWS_NS) or ""
             desc = re.sub(r"(?s)<[^>]+>", " ", _htmlmod.unescape(desc_raw)).strip()
+            # Убираем заголовок из начала описания (Google News его туда дублирует)
+            desc_clean = desc
+            ti_low = ti.lower().strip()
+            desc_low = desc.lower()
+            if ti_low and desc_low.startswith(ti_low):
+                desc_clean = desc[len(ti):].lstrip(" -—:–·\n\r").strip()
+            elif ti_low and len(ti_low) > 10:
+                idx = desc_low.find(ti_low[:min(len(ti_low), 40)])
+                if 0 <= idx < 80:
+                    desc_clean = desc[idx + len(ti):].lstrip(" -—:–·\n\r").strip() if idx + len(ti) < len(desc) else desc
+            if not desc_clean or len(desc_clean) < 30:
+                desc_clean = desc
+            desc = desc_clean
             blob = (ti + " " + desc).lower()
             if any(w in blob for w in NEWS_BLOCK_WORDS): continue
             gd = (it.findtext("guid") or lk or ti).strip()
@@ -2209,7 +2231,7 @@ async def news_collect(topic, want=NEWS_PER_TOPIC):
                          "source": urlparse(lk).netloc.replace("www.",""), "guid": gd, "img": img})
     pool.sort(key=lambda x: x.get("guid", ""))
     picked = []
-    for it in pool[:want * 3]:
+    for it in pool[:want * 6]:
         if len(picked) >= want: break
         pu = await _news_resolve_url(it["url"])
         ib = None
