@@ -524,6 +524,8 @@ async def save_listing(user_id, data, status="PENDING_MODERATION", is_trial=Fals
 def _norm_txt(s):
     s = (s or "").lower(); s = re.sub(r"[^0-9a-zа-яё]+", " ", s)
     return re.sub(r"\s+", " ", s).strip()
+def _norm_cmp(s):
+    return re.sub(r"[^0-9a-zа-яё]+", "", (s or "").lower())
 async def dup_check(data, uid, exclude_id=None):
     title = _norm_txt(data.get("model")); desc = _norm_txt(data.get("description"))
     blob = (title + " " + desc).strip(); best = (0.0, None, False, "")
@@ -2109,26 +2111,34 @@ async def _news_download_image(url, referer=None):
     low = url.lower().split("?")[0]
     if low.endswith((".svg",".ico",".heic",".heif",".tif",".tiff",".bmp")): return None
     if any(w in low for w in NEWS_IMG_SKIP): return None
+    if any(d in low for d in ("google", "gstatic", "ggpht", "googleusercontent")): return None
     try: data, _, _ = await _news_http(url, max_bytes=NEWS_IMG_MAX, referer=referer)
     except Exception: return None
     if not data or len(data) < 5000: return None
     if data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or (data[:4] == b"RIFF" and data[8:12] == b"WEBP") or data[:6] in (b"GIF87a", b"GIF89a"): return data
     return None
 async def _stock_image(topic):
-    kws = TOPIC_IMAGE_KEYWORDS.get(topic, ["гаджет","мода","искусство","наука"])
+    kws = TOPIC_IMAGE_KEYWORDS.get(topic, ["гаджет", "мода", "искусство", "наука"])
     for kw in kws:
         try:
             api = ("https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch="
-                   f"{quote(kw)}&gsrlimit=3&gsrnamespace=6&prop=imageinfo&iiprop=url&format=json")
-            data, _, _ = await _news_http(api, max_bytes=200_000)
+                   f"{quote(kw)}&gsrlimit=6&gsrnamespace=6&prop=imageinfo&iiprop=url|size&format=json")
+            data, _, _ = await _news_http(api, max_bytes=300_000)
             js = json.loads(data.decode("utf-8", "ignore"))
-            for pg in ((js.get("query") or {}).get("pages") or {}).values():
-                u = ((pg.get("imageinfo") or [{}])[0].get("url") or "")
+            pages = ((js.get("query") or {}).get("pages") or {})
+            for pg in sorted(pages.values(), key=lambda p: -(p.get("index", 0))):
+                ii = (pg.get("imageinfo") or [{}])[0]
+                u = ii.get("url") or ""
+                w, h = ii.get("width") or 0, ii.get("height") or 0
                 lw = u.lower()
-                if lw.endswith((".svg", ".gif")) or "logo" in lw: continue
+                if not lw.startswith("http"): continue
+                if lw.endswith((".svg", ".gif", ".tif")): continue
+                if any(b in lw for b in ("logo", "icon", "flag", "coat_of_arms", "emblem", "signature")): continue
+                if w and h and (w < 600 or h < 400): continue
                 img = await _news_download_image(u, referer="https://commons.wikimedia.org/")
                 if img: return img
-        except Exception: pass
+        except Exception:
+            pass
     return None
 async def _news_fallback_photo(topic):
     async with aiosqlite.connect(DB_PATH) as db:
@@ -2154,14 +2164,12 @@ def news_caption(row, preview=False):
     url = str(row_get(row, "url", "")).replace('"', "%22")
     src = escape_html(row_get(row, "source", "источник"))
     def build(sm):
-        # Страховка: убираем заголовок из summary, если он там продублировался
-        sm_clean = sm
-        ti_plain = _strip_tags(title).strip()
-        if ti_plain and len(ti_plain) > 10:
-            sm_plain = _strip_tags(sm).strip()
-            if sm_plain.lower().startswith(ti_plain.lower()):
-                sm = sm[len(ti_plain):].lstrip(" -—:–·\n\r").strip()
-        body = f"{tags}\n{cfg.get('icon','📰')} {title}\n{sm}\n🔗 <a href=\"{escape_html(url)}\">Читать — {src}</a>"
+        nts, nsm = _norm_cmp(_strip_tags(title)), _norm_cmp(_strip_tags(sm))
+        if nts and nsm and (nsm.startswith(nts) or (len(nts) > 24 and nsm.startswith(nts[:len(nts) - 10]))):
+            sm = ""
+        body = f"{tags}\n{cfg.get('icon','📰')} {title}"
+        if sm: body += f"\n{sm}"
+        body += f"\n🔗 <a href=\"{escape_html(url)}\">Читать — {src}</a>"
         return (f"📰 Черновик · {cfg.get('name','')}\n{body}") if preview else body
     body = build(summary)
     if tg_len(_strip_tags(body)) > MAX_CAPTION:
@@ -2198,19 +2206,14 @@ async def news_collect(topic, want=NEWS_PER_TOPIC):
             if not ti or not lk: continue
             desc_raw = it.findtext("description") or it.findtext("content:encoded", namespaces=NEWS_NS) or ""
             desc = re.sub(r"(?s)<[^>]+>", " ", _htmlmod.unescape(desc_raw)).strip()
-            # Убираем заголовок из начала описания (Google News его туда дублирует)
-            desc_clean = desc
-            ti_low = ti.lower().strip()
-            desc_low = desc.lower()
-            if ti_low and desc_low.startswith(ti_low):
-                desc_clean = desc[len(ti):].lstrip(" -—:–·\n\r").strip()
-            elif ti_low and len(ti_low) > 10:
-                idx = desc_low.find(ti_low[:min(len(ti_low), 40)])
-                if 0 <= idx < 80:
-                    desc_clean = desc[idx + len(ti):].lstrip(" -—:–·\n\r").strip() if idx + len(ti) < len(desc) else desc
-            if not desc_clean or len(desc_clean) < 30:
-                desc_clean = desc
-            desc = desc_clean
+            desc = re.sub(r"\s+", " ", desc).strip()
+            nd, nt = _norm_cmp(desc), _norm_cmp(ti)
+            if nt and nd.startswith(nt):
+                desc = ""
+            elif nt and len(nt) > 24 and nd.startswith(nt[:len(nt) - 10]):
+                desc = ""
+            if desc and len(desc) < 40:
+                desc = ""
             blob = (ti + " " + desc).lower()
             if any(w in blob for w in NEWS_BLOCK_WORDS): continue
             gd = (it.findtext("guid") or lk or ti).strip()
@@ -2235,12 +2238,13 @@ async def news_collect(topic, want=NEWS_PER_TOPIC):
         if len(picked) >= want: break
         pu = await _news_resolve_url(it["url"])
         ib = None
-        if it.get("img"):
-            ib = await _news_download_image(it["img"], referer=pu)
-        if not ib:
-            for c in (await _news_article_images(pu))[:6]:
-                ib = await _news_download_image(c, referer=pu)
-                if ib: break
+        if "news.google.com" not in pu:
+            if it.get("img"):
+                ib = await _news_download_image(it["img"], referer=pu)
+            if not ib:
+                for c in (await _news_article_images(pu))[:6]:
+                    ib = await _news_download_image(c, referer=pu)
+                    if ib: break
         if not ib: ib = await _stock_image(topic)
         fb = None if ib else await _news_fallback_photo(topic)
         if not ib and not fb: continue
