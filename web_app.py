@@ -70,11 +70,21 @@ text-decoration:none;font-weight:700;font-size:14px}
 .jt-menu a:hover{background:rgba(90,176,255,.16)}
 .jt-menu .jt-rating{padding:10px 12px;color:#ffd79a;font-weight:800;font-size:13px;border-bottom:1px solid rgba(255,255,255,.09);margin-bottom:6px}
 .jt-menu .jt-out{color:#ffb3bb !important;border-top:1px solid rgba(255,255,255,.09);margin-top:6px;padding-top:12px}
-.btn:not(.ghost):not(.warn),a.btn:not(.ghost):not(.warn),button.btn:not(.ghost):not(.warn),
-.chip.on,.tabs a.on,.seg .on,.pill.top{color:#04122b !important;font-weight:800 !important}
-.btn.ghost,a.btn.ghost,button.ghost{color:#eef4ff !important;font-weight:700 !important}
-.btn.warn,a.btn.warn,button.warn{color:#fff !important;font-weight:800 !important}
-.btn .mut,a.btn .mut{color:inherit !important;opacity:.85}
+.btn:not(.ghost):not(.warn),a.btn:not(.ghost):not(.warn),button.btn:not(.ghost):not(.warn){
+background:linear-gradient(92deg,#5ab0ff,#9fe8ff)!important;color:#04122b!important;font-weight:900!important;border:0!important}
+.btn.ghost,a.btn.ghost,button.ghost{background:rgba(255,255,255,.13)!important;color:#eef4ff!important;
+border:1px solid rgba(255,255,255,.32)!important;font-weight:800!important}
+.btn.warn,a.btn.warn,button.warn{background:linear-gradient(92deg,#ff2f87,#ffb43d)!important;color:#fff!important;font-weight:900!important;border:0!important}
+.chip.on,.tabs a.on,.seg .on,.pill.top{color:#04122b!important;font-weight:800!important}
+.avt{width:34px;height:34px;border-radius:50%;object-fit:cover;flex:0 0 auto;background:#0b1430}
+.avt.sm{width:24px;height:24px}
+.avt-f{display:inline-flex;align-items:center;justify-content:center;border-radius:50%;
+background:linear-gradient(140deg,#1533c9,#5ab0ff);color:#fff;font-weight:800}
+.who{display:flex;align-items:center;gap:8px;font-size:12.5px;color:#93a6cf;font-weight:700;margin:3px 0}
+.who b{color:#eef4ff}
+.mrow{display:flex;gap:8px;align-items:flex-end;margin-bottom:2px}
+.mrow.me{flex-direction:row-reverse}
+.seller .avt{width:44px;height:44px}
 nav .b img,.brand img,.jt-logo{width:28px;height:28px;object-fit:contain;border-radius:7px;display:inline-block;vertical-align:middle}
 '''
 
@@ -379,7 +389,71 @@ async def _rating(app, uid):
         return (round(r[0], 1) if r and r[0] else 0.0), (r[1] if r else 0)
     except Exception:
         return 0.0, 0
+_AV_CACHE: dict = {}
 
+
+async def _user_meta(app, uid):
+    key = ("meta", uid)
+    if key in _AV_CACHE:
+        return _AV_CACHE[key]
+    meta = {"uid": uid, "username": "", "name": str(uid), "photo": False, "emoji": ""}
+    try:
+        ch = await app["web_bot"].get_chat(uid)
+        meta["username"] = ch.username or ""
+        meta["name"] = ch.first_name or ch.last_name or str(uid)
+        first = (ch.first_name or "").strip()
+        if first and not first[0].isalnum():
+            meta["emoji"] = first[0]
+        try:
+            ph = await app["web_bot"].get_user_profile_photos(uid, limit=1)
+            meta["photo"] = bool(ph.total_count)
+            if meta["photo"]:
+                _AV_CACHE[("fid", uid)] = ph.photos[0][0].file_id
+        except Exception:
+            meta["photo"] = False
+    except Exception:
+        pass
+    if len(_AV_CACHE) > 900:
+        _AV_CACHE.clear()
+    _AV_CACHE[key] = meta
+    return meta
+
+
+def _av_html(uid, meta, cls="avt"):
+    letter = meta.get("emoji") or (meta.get("name") or "?")[:1]
+    fb = f"<span class='{cls} avt-f'>{_e(letter.upper())}</span>"
+    return f"<img class='{cls}' src='/uavatar/{uid}' alt='' onerror=\"this.outerHTML='{fb.replace(chr(39), chr(92)+chr(39))}'\">"
+
+
+def _who_html(uid, meta, role):
+    tag = ("@" + meta["username"]) if meta["username"] else _e(meta["name"])
+    return f"<div class='who'>{_av_html(uid, meta)}<span>{role}: <b>{tag}</b></span></div>"
+
+
+@safe_handler
+async def r_uavatar(request):
+    app = request.app
+    try:
+        uid = int(request.match_info["uid"])
+    except ValueError:
+        raise web.HTTPNotFound()
+    fid = _AV_CACHE.get(("fid", uid))
+    if fid is None:
+        meta = await _user_meta(app, uid)
+        fid = _AV_CACHE.get(("fid", uid))
+        if not fid or not meta.get("photo"):
+            raise web.HTTPNotFound()
+    data = _AV_CACHE.get(("bytes", uid))
+    if data is None:
+        f = await app["web_bot"].get_file(fid)
+        buf = io.BytesIO()
+        await app["web_bot"].download_file(f.file_path, destination=buf)
+        data = buf.getvalue()
+        if len(_AV_CACHE) > 900:
+            _AV_CACHE.clear()
+        _AV_CACHE[("bytes", uid)] = data
+    mime = "image/png" if str(fid).lower().endswith(".png") else "image/jpeg"
+    return web.Response(body=data, content_type=mime, headers={"Cache-Control": "public, max-age=3600"})
 
 async def bal(app, uid):
     async with aiosqlite.connect(app["web_db"]) as db:
@@ -533,7 +607,8 @@ async def _lot_page(request, lid):
     badge = {"ACTIVE": ("ok", "✅ Актуально"), "RESERVED": ("wait", "🔒 Зарезервировано"),
              "SOLD": ("sold", "❌ Продано / снято"), "PENDING_MODERATION": ("wait", "🕓 На модерации"),
              "REJECTED": ("sold", "⛔ Отклонено")}.get(st, ("wait", st))
-    nick = await _nick(app, l["user_id"])
+    smeta = await _user_meta(app, l["user_id"])
+    nick = ("@" + smeta["username"]) if smeta["username"] else smeta["name"]
     avg, cnt = await _rating(app, l["user_id"])
     own = uid == l["user_id"]
     base = _base(request)
@@ -580,7 +655,7 @@ async def _lot_page(request, lid):
             + (f"<span>💾 {_e(l['memory'])}</span>" if l["memory"] and l["memory"] != "—" else "")
             + f"<span>📅 {created}</span>" + (f"<span>⏳ до {exp}</span>" if exp else "") + "</div>"
             f"<div class='desc'>{_e(l['description'])}</div>"
-            f"<div class='seller'><div class='av'>{_e((nick or '?')[:1].upper())}</div><div><b>{_e(nick)}</b>"
+            f"<div class='seller'>{_av_html(l['user_id'], smeta)}<div><b>{_e(nick)}</b>"
             f"<div class='mut'>⭐ {avg} · {cnt} отзывов</div></div>"
             f"<a class='btn sm ghost' style='margin-left:auto' href='tg://user?id={l['user_id']}'>Telegram</a></div>"
             f"<div class='row'>{acts}</div>"
@@ -780,8 +855,17 @@ async def r_me(request):
             db.row_factory = aiosqlite.Row
             async with db.execute("SELECT c.*, l.model FROM chats c JOIN listings l ON l.id=c.listing_id WHERE c.seller_id=? ORDER BY c.id DESC", (uid,)) as c:
                 rows = await c.fetchall()
-        items = "".join(f"<div class='lot'><div class='t'><b>{_e(r['model'])}</b><span class='mut'>покупатель {r['buyer_id']}</span></div>"
-                        f"<a class='btn sm' href='/schats/{r['id']}'>Открыть чат</a></div>" for r in rows)
+        metas = {}
+        for r in rows:
+            if r["buyer_id"] not in metas:
+                metas[r["buyer_id"]] = await _user_meta(app, r["buyer_id"])
+        items = ""
+        for r in rows:
+            mt = metas[r["buyer_id"]]
+            tag = ("@" + mt["username"]) if mt["username"] else _e(mt["name"])
+            items += (f"<div class='lot'>{_av_html(r['buyer_id'], mt, 'avt sm')}<div class='t'><b>{_e(r['model'])}</b>"
+                      f"<span class='mut'>покупатель {tag}</span></div>"
+                      f"<a class='btn sm' href='/schats/{r['id']}'>Открыть чат</a></div>")
         body = f"<div class='card'><h2>Чаты покупателей</h2><p class='mut'>Покупатели пишут с сайта, вы отвечаете здесь или в Telegram.</p>{items or '<p class=mut>Пока нет сообщений.</p>'}</div>"
     elif tab == "fav":
         async with aiosqlite.connect(app["web_db"]) as db:
@@ -1008,6 +1092,7 @@ async def r_stats(request):
 
 
 @safe_handler
+@safe_handler
 async def r_schats(request):
     app = request.app
     uid = await current_user(app, request)
@@ -1020,9 +1105,19 @@ async def r_schats(request):
         if not ch: raise web.HTTPFound("/me?tab=chats")
         async with db.execute("SELECT sender, text FROM chat_messages WHERE chat_id=? ORDER BY id", (cid,)) as c:
             msgs = await c.fetchall()
-    items = "".join(f"<div class='m {'me' if m['sender'] == 'seller' else 'them'}'>{_e(m['text'])}</div>" for m in msgs)
-    body = (f"<div class='card'><h2>Чат: {_e(ch['model'])}</h2><p class='mut'>Покупатель {ch['buyer_id']} видит ваши ответы на сайте.</p></div>"
-            f"<div class='chat'><div class='msgs' id='msgs'>{items}</div>"
+    me = await _user_meta(app, uid)
+    them = await _user_meta(app, ch["buyer_id"])
+    head = ("<div class='card'><h2>Чат: " + _e(ch["model"]) + "</h2>"
+            + _who_html(ch["buyer_id"], them, "Покупатель")
+            + _who_html(uid, me, "Вы (продавец)")
+            + "<p class='mut'>Покупатель видит ваши ответы на сайте.</p></div>")
+    items = ""
+    for mmsg in msgs:
+        is_me = mmsg["sender"] == "seller"
+        m_uid, m_meta = (uid, me) if is_me else (ch["buyer_id"], them)
+        items += (f"<div class='mrow {'me' if is_me else ''}'>{_av_html(m_uid, m_meta, 'avt sm')}"
+                  f"<div class='m {'me' if is_me else 'them'}'>{_e(mmsg['text'])}</div></div>")
+    body = (head + f"<div class='chat'><div class='msgs' id='msgs'>{items}</div>"
             f"<form class='cin' method='post' action='/act'><input type='hidden' name='action' value='chat_reply'>"
             f"<input type='hidden' name='cid' value='{cid}'><input name='text' placeholder='Ваш ответ…' maxlength='500' autocomplete='off'>"
             "<button class='btn' type='submit'>➤</button></form></div>")
@@ -1167,6 +1262,7 @@ async def _chat_for(app, lid, buyer_id):
 
 
 @safe_handler
+@safe_handler
 async def r_chat(request):
     app = request.app
     uid = await current_user(app, request)
@@ -1174,13 +1270,22 @@ async def r_chat(request):
     lid = int(request.match_info["lid"])
     cid, l = await _chat_for(app, lid, uid)
     if not cid or l["user_id"] == uid: raise web.HTTPFound(f"/lot/{lid}")
-    body = (f"<div class='card'><h2>Чат: {_e(l['model'])}</h2><p class='mut'>Продавец отвечает в Telegram или на сайте — ответы появляются здесь.</p></div>"
-            f"<div class='chat'><div class='msgs' id='msgs'></div><form class='cin' id='cf'>"
+    me = await _user_meta(app, uid)
+    them = await _user_meta(app, l["user_id"])
+    head = ("<div class='card'><h2>Чат: " + _e(l["model"]) + "</h2>"
+            + _who_html(uid, me, "Вы (покупатель)")
+            + _who_html(l["user_id"], them, "Продавец")
+            + "<p class='mut'>Продавец отвечает в Telegram или на сайте — ответы появляются здесь.</p></div>")
+    body = (head + "<div class='chat'><div class='msgs' id='msgs'></div><form class='cin' id='cf'>"
             "<input id='ct' placeholder='Сообщение продавцу…' maxlength='500' autocomplete='off'><button class='btn' type='submit'>➤</button></form></div>"
-            f"<script>var CID={cid},SINCE=0;async function load(){{try{{var r=await fetch('/api/chat/'+CID+'?since='+SINCE);var j=await r.json();"
+            f"<script>var CID={cid},SINCE=0,AV_ME='/uavatar/{uid}',AV_THEM='/uavatar/{l['user_id']}';"
+            "function mkav(u){var i=document.createElement('img');i.className='avt sm';i.src=u;i.alt='';return i}"
+            "async function load(){try{var r=await fetch('/api/chat/'+CID+'?since='+SINCE);var j=await r.json();"
             "var box=document.getElementById('msgs');var sc=box.scrollTop+box.clientHeight>=box.scrollHeight-40;"
-            "j.items.forEach(function(m){var d=document.createElement('div');d.className='m '+(m.sender==='buyer'?'me':'them');"
-            "d.textContent=m.text;box.appendChild(d)});if(j.items.length){SINCE=j.last;if(sc)box.scrollTop=box.scrollHeight}}catch(e){}}"
+            "j.items.forEach(function(m){var row=document.createElement('div');row.className='mrow '+(m.sender==='buyer'?'me':'');"
+            "row.appendChild(mkav(m.sender==='buyer'?AV_ME:AV_THEM));var d=document.createElement('div');"
+            "d.className='m '+(m.sender==='buyer'?'me':'them');d.textContent=m.text;row.appendChild(d);box.appendChild(row)});"
+            "if(j.items.length){SINCE=j.last;if(sc)box.scrollTop=box.scrollHeight}}catch(e){}}"
             "load();setInterval(load,3000);document.getElementById('cf').onsubmit=async function(e){e.preventDefault();var i=document.getElementById('ct');var t=i.value.trim();if(!t)return;i.value='';"
             "await fetch('/api/chat/'+CID,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:t})});load()};</script>")
     return web.Response(text=page("Чат", body, user=uid), content_type="text/html", charset="utf-8")
@@ -1216,9 +1321,12 @@ async def r_chat_send(request):
         if not ch: raise web.HTTPForbidden()
         cur = await db.execute("INSERT INTO chat_messages (chat_id, sender, text, created_at) VALUES (?,?,?,?)", (cid, "buyer", text, _now()))
         mid = cur.lastrowid; await db.commit()
+    bmeta = await _user_meta(app, uid)
+    btag = ("@" + bmeta["username"]) if bmeta["username"] else _e(bmeta["name"])
     try:
         sent = await app["web_bot"].send_message(ch["seller_id"],
-            f"💬 Покупатель с сайта по объявлению #{ch['listing_id']}:\n\n{text}\n\nОтветьте ответом на это сообщение — или откройте чат на сайте: {_base(request)}/schats/{cid}")
+            f"💬 Сообщение с сайта (витрина)\nПокупатель: {btag}\nОбъявление #{ch['listing_id']}\n\n{text}\n\n"
+            f"Ответьте репликой на это сообщение — или откройте чат: {_base(request)}/schats/{cid}")
         async with aiosqlite.connect(app["web_db"]) as db:
             await db.execute("UPDATE chat_messages SET tg_message_id=? WHERE id=?", (sent.message_id, mid)); await db.commit()
     except Exception:
@@ -1237,6 +1345,7 @@ def setup_web(app, db_path, bot, admin_id, rebuild_caption, pin_first_posts, unp
     app.router.add_get("/new", r_new_get); app.router.add_post("/new", r_new_post)
     app.router.add_get("/sitephoto/{owner}/{oid}/{idx}", r_sitephoto)
     app.router.add_get("/tgphoto/{fid}", r_tgphoto)
+    app.router.add_get("/uavatar/{uid}", r_uavatar)
     app.router.add_get("/lot/{lid}/chat", r_chat); app.router.add_get("/api/chat/{cid}", r_chat_poll)
     app.router.add_post("/api/chat/{cid}", r_chat_send)
     app.middlewares.append(site_middleware)
