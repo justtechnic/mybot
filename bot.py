@@ -3660,6 +3660,71 @@ async def cmd_fixlot(m):
         if base: await indexnow_ping([f"{base}/lot/{lid}", base + "/"])
     except Exception: pass
     await m.answer(f"✅ #{lid} снова активно на 7 дней, подпись с 🇷🇺 обновлена.\n{_site_base()}/lot/{lid}")
+@dp.message(Command("diag"))
+async def cmd_diag(m):
+    if m.from_user.id != ADMIN_ID: return
+    now = utc_now().isoformat()
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async def cnt(q):
+            try:
+                async with db.execute(q) as c: return (await c.fetchone())[0]
+            except Exception: return "нет таблицы"
+        statuses = []
+        try:
+            async with db.execute("SELECT status, COUNT(*) c FROM listings GROUP BY status ORDER BY c DESC") as c:
+                statuses = [f"{r['status'] or 'NULL'}: {r['c']}" for r in await c.fetchall()]
+        except Exception as e:
+            statuses = [str(e)]
+        async with db.execute("SELECT id,user_id,model,status,expires_at,photos FROM listings ORDER BY id DESC LIMIT 8") as c:
+            rows = await c.fetchall()
+        sp = await cnt("SELECT COUNT(*) FROM site_photos")
+        sa = await cnt("SELECT COUNT(*) FROM site_assets")
+        lg = await cnt("SELECT COUNT(*) FROM site_assets WHERE key='logo'")
+        pay = await cnt("SELECT COUNT(*) FROM payments")
+    lines = []
+    for r in rows:
+        exp = row_get(r, "expires_at", "") or ""
+        tg = len([x for x in (row_get(r, "photos", "") or "").split(",") if x])
+        flag = "ИСТЁК" if exp and exp < now else "ок"
+        lines.append(f"#{r['id']} u{r['user_id']} {row_get(r,'status','')} {flag} фото{tg} {(row_get(r,'model','') or '')[:20]}")
+    files = [p for p in ("logo.png", "logo.jpg", MAIN_MENU_PHOTO) if p and os.path.exists(p)]
+    sz = os.path.getsize(DB_PATH)//1024 if os.path.exists(DB_PATH) else 0
+    await m.answer("<pre>" + escape_html(
+        f"БД: {DB_PATH} ({sz} КБ)\nСтатусы: {', '.join(statuses)}\n"
+        f"site_photos: {sp} | site_assets: {sa} | logo в БД: {lg}\nПлатежей: {pay}\n"
+        f"Файлы логотипа на диске: {', '.join(files) or 'нет'}\nMAIN_MENU_PHOTO: {MAIN_MENU_PHOTO[:40]}\n\n"
+        + "\n".join(lines)) + "</pre>", parse_mode="HTML")
+@dp.message(Command("lots_all"))
+async def cmd_lots_all(m):
+    if m.from_user.id != ADMIN_ID: return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT id,user_id,model,status FROM listings ORDER BY id DESC LIMIT 30") as c:
+            rows = await c.fetchall()
+    if not rows: await m.answer("Объявлений нет."); return
+    await m.answer("Все объявления (любые статусы):\n<pre>" + escape_html("\n".join(
+        f"#{r['id']} u{r['user_id']} {row_get(r,'status','')} {(row_get(r,'model','') or '')[:24]}" for r in rows)) + "</pre>", parse_mode="HTML")
+@dp.message(Command("lotfix"))
+async def cmd_lotfix(m):
+    if not await require_sudo(m): return
+    p = (m.text or "").split()
+    if len(p) < 2 or not p[1].isdigit(): await m.answer("/lotfix ID"); return
+    lid = int(p[1])
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM listings WHERE id=?", (lid,)) as c: ad = await c.fetchone()
+    if not ad: await m.answer("Нет такого ID."); return
+    ne = (utc_now() + timedelta(days=7)).isoformat()
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE listings SET status='ACTIVE', is_trial=0, expires_at=?, reserved_until=NULL WHERE id=?", (ne, lid)); await db.commit()
+        async with db.execute("SELECT * FROM listings WHERE id=?", (lid,)) as c: ad = await c.fetchone()
+    cap = await rebuild_caption(ad, status="АКТУАЛЬНО", promoted=bool(row_get(ad, "is_promoted", 0)))
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE listings SET full_caption=? WHERE id=?", (cap, lid)); await db.commit()
+    await ensure_save_kb(ad)
+    await m.answer(f"✅ #{lid} активен до {ne[:10]}, подпись обновлена (🇷🇺).\nСайт: {_site_base()}/lot/{lid}\n"
+                   "Если там всё ещё «продано» — страницу отдаёт старый catalog_web, нужен web_app v6.")
 @dp.message(Command("addcols"))
 async def cmd_addcols(m):
     if m.from_user.id != ADMIN_ID: return
