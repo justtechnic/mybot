@@ -3557,6 +3557,30 @@ async def _save_logo_bytes(raw):
         except Exception: pass
     await save_asset(DB_PATH, "logo", data, mime)
     return len(data), mime
+async def _logo_from_menu():
+    src = MAIN_MENU_PHOTO
+    if not src:
+        return None
+    if os.path.exists(src):
+        raw = open(src, "rb").read()
+    elif len(src) > 20:
+        f = await bot.get_file(src)
+        buf = io.BytesIO(); await bot.download_file(f.file_path, destination=buf)
+        raw = buf.getvalue()
+    else:
+        return None
+    return await _save_logo_bytes(raw)
+@dp.message(Command("logosync"))
+async def cmd_logosync(m):
+    if m.from_user.id != ADMIN_ID: return
+    try:
+        r = await _logo_from_menu()
+    except Exception as e:
+        await m.answer(f"❌ Не удалось взять фото: {escape_html(scrub(e))}"); return
+    if not r:
+        await m.answer("❌ MAIN_MENU_PHOTO не задан или недоступен.\nЗагрузите вручную: /setlogo"); return
+    size, mime = r
+    await m.answer(f"✅ Логотип сайта взят из MAIN_MENU_PHOTO ({size//1024} КБ, {mime}).\nОбновите страницу сайта.")
 @dp.message(Command("setlogo"))
 async def cmd_setlogo(m, state):
     if m.from_user.id != ADMIN_ID: return
@@ -3783,6 +3807,12 @@ async def cmd_addcols(m):
 async def cmd_addtables(m):
     if m.from_user.id != ADMIN_ID: return
     await init_web_db(DB_PATH)
+    if not await get_asset(DB_PATH, "logo"):
+        try:
+            await _logo_from_menu()
+            log("🖼 Логотип сайта взят из MAIN_MENU_PHOTO")
+        except Exception as e:
+            log("logo autostart:", e)
     await m.answer("✅ Веб-таблицы созданы/проверены:\n• web_sessions\n• web_pending\n• site_drafts\n• site_photos\n• site_assets\n• chats\n• chat_messages\n• web_ledger")
 @dp.message(~F.text, F.chat.type == ChatType.PRIVATE)
 async def handle_non_text(m, state):
@@ -3833,6 +3863,7 @@ async def setup_bot_commands():
         BotCommand(command="dbcheck", description="🗂 Таблицы"), BotCommand(command="fix_buttons", description="🔘 Кнопки"),
         BotCommand(command="addcols", description="🩹 Миграция БД"), BotCommand(command="addtables", description="🌐 Веб-таблицы"),
         BotCommand(command="setlogo", description="🖼 Логотип сайта"), BotCommand(command="logo", description="🖼 Статус логотипа"),
+        BotCommand(command="logosync", description="🖼 Логотип из MAIN_MENU_PHOTO"),
         BotCommand(command="diag", description="🩺 Диагностика"), BotCommand(command="lots_all", description="📋 Все статусы"),
         BotCommand(command="lastlot", description="🆕 Последние объявления"), BotCommand(command="lotinfo", description="🔎 Диагностика лота"),
         BotCommand(command="lotfix", description="♻️ Вернуть лот"), BotCommand(command="fix_flags", description="🇷🇺 Флаг во всех постах"),
