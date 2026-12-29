@@ -494,7 +494,8 @@ def _auth_panel(avg, cnt):
             f'<div class="jt-rating">{rating}</div>'
             '<a href="/me">🥷 Профиль</a>'
             '<a href="/new">＋ Опубликовать объявление</a>'
-            '<a href="/me?tab=lots">📚 Мои объявления</a>'
+            '<a href="/me?tab=lots">📚 Мои объявления</a>
+            <a href="/me?tab=chats">💬 Чаты</a>'
             '<a href="/me?tab=fav">⭐️ Избранное</a>'
             '<a href="/me?tab=reviews">💬 Отзывы и рейтинг</a>'
             '<a href="/me?tab=subs">🔔 Подписки</a>'
@@ -836,7 +837,7 @@ async def r_me(request):
         sold = sum(1 for l in lots if l["status"] == "SOLD")
         async with aiosqlite.connect(app["web_db"]) as db:
             async with db.execute("SELECT COUNT(*) FROM favorites WHERE user_id=?", (uid,)) as c: fv = (await c.fetchone())[0]
-            async with db.execute("SELECT COUNT(*) FROM chats WHERE seller_id=?", (uid,)) as c: ch = (await c.fetchone())[0]
+            async with db.execute("SELECT COUNT(*) FROM chats WHERE seller_id=? OR buyer_id=?", (uid, uid)) as c: ch = (await c.fetchone())[0]
         avg, cnt = await _rating(app, uid)
         body = (f"<div class='card'><h2>Обзор</h2><div class='kv'>"
                 f"<div><span>Баланс постов</span><b class='big'>{b}</b></div>"
@@ -850,23 +851,28 @@ async def r_me(request):
     elif tab == "lots":
         lots = await _my_lots(app, uid)
         body = NO_DUP_HTML + f"<div class='card'><h2>Мои объявления</h2>{''.join(_lot_row(l) for l in lots) or '<p class=mut>Пока пусто.</p>'}</div>"
-    elif tab == "chats":
+        elif tab == "chats":
         async with aiosqlite.connect(app["web_db"]) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute("SELECT c.*, l.model FROM chats c JOIN listings l ON l.id=c.listing_id WHERE c.seller_id=? ORDER BY c.id DESC", (uid,)) as c:
-                rows = await c.fetchall()
+                srows = await c.fetchall()
+            async with db.execute("SELECT c.*, l.model FROM chats c JOIN listings l ON l.id=c.listing_id WHERE c.buyer_id=? ORDER BY c.id DESC", (uid,)) as c:
+                brows = await c.fetchall()
+        sitems = "".join(f"<div class='lot'><div class='t'><b>{_e(r['model'])}</b><span class='mut'>покупатель #{r['buyer_id']}</span></div>"
+                         f"<a class='btn sm' href='/schats/{r['id']}'>Открыть чат</a></div>" for r in srows)
         metas = {}
-        for r in rows:
-            if r["buyer_id"] not in metas:
-                metas[r["buyer_id"]] = await _user_meta(app, r["buyer_id"])
-        items = ""
-        for r in rows:
-            mt = metas[r["buyer_id"]]
+        for r in brows:
+            if r["seller_id"] not in metas:
+                metas[r["seller_id"]] = await _user_meta(app, r["seller_id"])
+        bitems = ""
+        for r in brows:
+            mt = metas[r["seller_id"]]
             tag = ("@" + mt["username"]) if mt["username"] else _e(mt["name"])
-            items += (f"<div class='lot'>{_av_html(r['buyer_id'], mt, 'avt sm')}<div class='t'><b>{_e(r['model'])}</b>"
-                      f"<span class='mut'>покупатель {tag}</span></div>"
-                      f"<a class='btn sm' href='/schats/{r['id']}'>Открыть чат</a></div>")
-        body = f"<div class='card'><h2>Чаты покупателей</h2><p class='mut'>Покупатели пишут с сайта, вы отвечаете здесь или в Telegram.</p>{items or '<p class=mut>Пока нет сообщений.</p>'}</div>"
+            bitems += (f"<div class='lot'>{_av_html(r['seller_id'], mt, 'avt sm')}<div class='t'><b>{_e(r['model'])}</b>"
+                       f"<span class='mut'>продавец {tag}</span></div>"
+                       f"<a class='btn sm' href='/lot/{r['listing_id']}/chat'>Открыть чат</a></div>")
+        body = (f"<div class='card'><h2>Я продавец</h2><p class='mut'>Покупатели пишут с сайта, вы отвечаете здесь или в Telegram.</p>{sitems or '<p class=mut>Пока нет сообщений.</p>'}</div>"
+                f"<div class='card'><h2>Я покупатель</h2><p class='mut'>Ваши переписки с продавцами по объявлениям.</p>{bitems or '<p class=mut>Пока пусто.</p>'}</div>")
     elif tab == "fav":
         async with aiosqlite.connect(app["web_db"]) as db:
             db.row_factory = aiosqlite.Row
