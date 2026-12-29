@@ -2882,6 +2882,75 @@ async def merge_backup(path):
             try: await db.execute("DETACH DATABASE src")
             except Exception: pass
     return added
+async def merge_backup_keep_ids(path):
+    added = 0; renumbered = []
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("ATTACH DATABASE ? AS src", (path,))
+        try:
+            async with db.execute("SELECT MAX(id) FROM src.listings") as c: bmax = (await c.fetchone())[0] or 0
+            async with db.execute("SELECT m.id FROM main.listings m WHERE NOT EXISTS (SELECT 1 FROM src.listings s WHERE s.id=m.id) ORDER BY m.id") as c:
+                local_only = [r[0] for r in await c.fetchall()]
+            nxt = bmax + 1
+            for old in local_only:
+                await db.execute("UPDATE main.listings SET id=? WHERE id=?", (nxt, old))
+                try: await db.execute("UPDATE main.favorites SET listing_id=? WHERE listing_id=?", (nxt, old))
+                except Exception: pass
+                try: await db.execute("UPDATE main.listing_stats SET listing_id=? WHERE listing_id=?", (nxt, old))
+                except Exception: pass
+                renumbered.append((old, nxt)); nxt += 1
+            mc = await _cols(db, "listings"); sc = await _cols(db, "listings", "src")
+            use = [c for c in mc if c in sc and SAFE_COL.match(c)]
+            async with db.execute("SELECT COUNT(*) FROM main.listings") as c: before = (await c.fetchone())[0]
+            await db.execute(f"INSERT OR IGNORE INTO main.listings ({', '.join(use)}) SELECT {', '.join('s.'+c for c in use)} FROM src.listings s")
+            async with db.execute("SELECT COUNT(*) FROM main.listings") as c: added = (await c.fetchone())[0] - before
+            await db.commit()
+        finally:
+            try: await db.execute("DETACH DATABASE src")
+            except Exception: pass
+    return added, renumbered
+@dp.message(Command("backups"))
+async def cmd_backups(m):
+    if m.from_user.id != ADMIN_ID: return
+    if BACKUP_CHAT_ID is None: await m.answer("❌ BACKUP_CHAT_ID не задан."); return
+    lines = []
+    async for msg in bot.get_chat_history(BACKUP_CHAT_ID, limit=60):
+        d = getattr(msg, "document", None)
+        if not d: continue
+        nm = (d.file_name or "").lower()
+        if not nm.endswith((".db", ".dbenc")): continue
+        lines.append((msg.message_id, msg.date.strftime("%m-%d %H:%M"), d.file_name, (d.file_size or 0)//1024))
+        if len(lines) >= 12: break
+    if not lines: await m.answer("Бэкапов в канале нет."); return
+    txt = "\n".join(f"#{mid} · {dt} · {nm} · {kb} КБ" for mid, dt, nm, kb in lines)
+    await m.answer("📚 Бэкапы в канале (свежие сверху):\n<pre>" + escape_html(txt) +
+                   "</pre>\n\nВернуть объявления с сохранением нумерации:\n/restore_msg НОМЕР_СООБЩЕНИЯ", parse_mode="HTML")
+@dp.message(Command("restore_msg"))
+async def cmd_restore_msg(m):
+    if not await require_sudo(m): return
+    p = (m.text or "").split()
+    if len(p) < 2 or not p[1].isdigit(): await m.answer("/restore_msg message_id"); return
+    mid = int(p[1]); target = None
+    async for hmsg in bot.get_chat_history(BACKUP_CHAT_ID, limit=120):
+        if hmsg.message_id == mid and getattr(hmsg, "document", None):
+            target = hmsg; break
+    if not target: await m.answer("❌ Не нашёл сообщение с файлом бэкапа."); return
+    doc = target.document; name = doc.file_name or "backup.db"
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    tmp = os.path.join(BACKUP_DIR, f"msg_{mid}.db")
+    try:
+        tf = await bot.get_file(doc.file_id); await bot.download_file(tf.file_path, tmp)
+        if name.lower().endswith(".dbenc"):
+            if not (CRYPTO_OK and BACKUP_PASSWORD): await m.answer("❌ Нужен BACKUP_PASSWORD."); return
+            dec = tmp + ".dec"; decrypt_file(tmp, dec, BACKUP_PASSWORD); os.remove(tmp); tmp = dec
+        cnt = await inspect_backup(tmp)
+        added, ren = await merge_backup_keep_ids(tmp)
+    except Exception as e:
+        await m.answer(f"❌ {escape_html(scrub(e))}"); return
+    finally:
+        try: os.remove(tmp)
+        except Exception: pass
+    rt = ", ".join(f"{a}→{b}" for a, b in ren[:10]) or "нет"
+    await m.answer(f"✅ Из бэкапа #{mid} ({cnt} объявл.) долито: {added}\nЛокальные без совпадений перенумерованы: {rt}\nПроверьте: /lastlot и /diag")
 @dp.message(Command("restore"))
 async def restore_db(m, state):
     if not await require_sudo(m): return
@@ -3945,6 +4014,7 @@ async def setup_bot_commands():
         BotCommand(command="setlogo", description="🖼 Логотип сайта"), BotCommand(command="logo", description="🖼 Статус логотипа"),
         BotCommand(command="logosync", description="🖼 Логотип из MAIN_MENU_PHOTO"),
         BotCommand(command="chatdiag", description="💬 Диагностика чатов"),
+        BotCommand(command="backups", description="📚 Бэкапы в канале"), BotCommand(command="restore_msg", description="♻️ Вернуть из бэкапа"),      
         BotCommand(command="diag", description="🩺 Диагностика"), BotCommand(command="lots_all", description="📋 Все статусы"),
         BotCommand(command="lastlot", description="🆕 Последние объявления"), BotCommand(command="lotinfo", description="🔎 Диагностика лота"),
         BotCommand(command="lotfix", description="♻️ Вернуть лот"), BotCommand(command="fix_flags", description="🇷🇺 Флаг во всех постах"),
