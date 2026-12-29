@@ -51,7 +51,6 @@ form.inline{display:inline}
 *{scrollbar-width:thin;scrollbar-color:#5ab0ff #0a1430}
 ::-webkit-scrollbar{width:10px;height:10px}::-webkit-scrollbar-track{background:#0a1430}
 ::-webkit-scrollbar-thumb{background:linear-gradient(180deg,#1533c9,#5ab0ff,#7ee0ff);border-radius:99px;border:3px solid #0a1430}
-::-webkit-scrollbar-thumb:hover{background:linear-gradient(180deg,#2f8bff,#7ee0ff)}
 '''
 
 AUTH_CSS = '''
@@ -187,6 +186,18 @@ LOGO_PATHS = ("/logo-mark", "/logo.png", "/logo.jpg", "/logo.svg", "/brand-og.pn
 PUB_WORDS = re.compile(r"размест|опублик|выстав|бесплатно", re.I)
 ANCHOR_RE = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.I | re.S)
 LOT_PATH_RE = re.compile(r"^/lot/(\d+)/?$")
+
+
+def _compress_photo(b):
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(b)).convert("RGB")
+        im.thumbnail((1600, 1600))
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=82, optimize=True)
+        return buf.getvalue()
+    except Exception:
+        return b
 
 
 def _e(s):
@@ -714,9 +725,7 @@ def _lot_row(l):
     pill = {"ACTIVE": ("ok", "активно"), "RESERVED": ("wait", "резерв"), "SOLD": ("sold", "продано"),
             "PENDING_MODERATION": ("wait", "модерация"), "REJECTED": ("sold", "отклонено")}.get(st, ("wait", st))
     img = f"/sitephoto/listing/{l['id']}/0"
-    if not l["photos"]:
-        pass
-    else:
+    if l["photos"]:
         img = f"/tgphoto/{l['photos'].split(',')[0]}"
     top = " <span class='pill top'>🔥 ТОП</span>" if l["is_promoted"] else ""
     a = [f"<span class='pill {pill[0]}'>{pill[1]}</span>{top}",
@@ -1087,8 +1096,12 @@ async def r_new_post(request):
     for f in form.getall("photos", []):
         if len(photos) >= 10: break
         b = f.file.read()
-        if 5000 < len(b) <= 5 * 1024 * 1024:
-            photos.append((b, f.content_type or "image/jpeg"))
+        if not (5000 < len(b) <= 8 * 1024 * 1024):
+            continue
+        b = _compress_photo(b)
+        if len(b) > 400 * 1024:
+            continue
+        photos.append((b, "image/jpeg"))
     if not photos:
         return web.Response(text=page("Ошибка", "<div class='err'>Нужно хотя бы одно фото.</div>" + FORM, user=uid), content_type="text/html", charset="utf-8")
     for k in ("model", "description", "price", "city", "category"):
