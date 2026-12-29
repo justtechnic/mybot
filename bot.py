@@ -228,6 +228,14 @@ async def send_backup_to_telegram(path, caption):
         msg = await bot.send_document(BACKUP_CHAT_ID, FSInputFile(path), caption=caption, disable_notification=True)
         try: await bot.pin_chat_message(BACKUP_CHAT_ID, msg.message_id, disable_notification=True)
         except Exception as e: log("pin backup:", e)
+        try:
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute("CREATE TABLE IF NOT EXISTS backup_index(message_id INTEGER PRIMARY KEY, file_id TEXT, file_name TEXT, size_kb INTEGER, created_at TEXT)")
+                await db.execute("INSERT OR REPLACE INTO backup_index (message_id, file_id, file_name, size_kb, created_at) VALUES (?,?,?,?,?)",
+                                 (msg.message_id, msg.document.file_id, msg.document.file_name or os.path.basename(path),
+                                  (msg.document.file_size or 0)//1024, utc_now().isoformat()))
+                await db.commit()
+        except Exception as e: log("backup_index:", e)
         return True
     except Exception as e: log("❌ Бэкап в канал:", e); return False
 async def restore_from_telegram(local_path):
@@ -2911,34 +2919,33 @@ async def merge_backup_keep_ids(path):
 @dp.message(Command("backups"))
 async def cmd_backups(m):
     if m.from_user.id != ADMIN_ID: return
-    if BACKUP_CHAT_ID is None: await m.answer("❌ BACKUP_CHAT_ID не задан."); return
-    lines = []
-    async for msg in bot.get_chat_history(BACKUP_CHAT_ID, limit=60):
-        d = getattr(msg, "document", None)
-        if not d: continue
-        nm = (d.file_name or "").lower()
-        if not nm.endswith((".db", ".dbenc")): continue
-        lines.append((msg.message_id, msg.date.strftime("%m-%d %H:%M"), d.file_name, (d.file_size or 0)//1024))
-        if len(lines) >= 12: break
-    if not lines: await m.answer("Бэкапов в канале нет."); return
-    txt = "\n".join(f"#{mid} · {dt} · {nm} · {kb} КБ" for mid, dt, nm, kb in lines)
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        try:
+            async with db.execute("SELECT * FROM backup_index ORDER BY message_id DESC LIMIT 12") as c: rows = await c.fetchall()
+        except Exception:
+            rows = []
+    if not rows:
+        await m.answer("📚 Индекс бэкапов пуст.\nСделайте /sudo PIN → /backup — и список появится здесь.")
+        return
+    txt = "\n".join(f"#{r['message_id']} · {(r['created_at'] or '')[:16]} · {r['file_name']} · {r['size_kb']} КБ" for r in rows)
     await m.answer("📚 Бэкапы в канале (свежие сверху):\n<pre>" + escape_html(txt) +
                    "</pre>\n\nВернуть объявления с сохранением нумерации:\n/restore_msg НОМЕР_СООБЩЕНИЯ", parse_mode="HTML")
 @dp.message(Command("restore_msg"))
 async def cmd_restore_msg(m):
     if not await require_sudo(m): return
     p = (m.text or "").split()
-    if len(p) < 2 or not p[1].isdigit(): await m.answer("/restore_msg message_id"); return
-    mid = int(p[1]); target = None
-    async for hmsg in bot.get_chat_history(BACKUP_CHAT_ID, limit=120):
-        if hmsg.message_id == mid and getattr(hmsg, "document", None):
-            target = hmsg; break
-    if not target: await m.answer("❌ Не нашёл сообщение с файлом бэкапа."); return
-    doc = target.document; name = doc.file_name or "backup.db"
+    if len(p) < 2 or not p[1].lstrip("#").isdigit(): await m.answer("/restore_msg НОМЕР_СООБЩЕНИЯ (из /backups)"); return
+    mid = int(p[1].lstrip("#"))
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM backup_index WHERE message_id=?", (mid,)) as c: row = await c.fetchone()
+    if not row: await m.answer("❌ Нет такого бэкапа в индексе. Список: /backups"); return
+    name = row["file_name"] or "backup.db"
     os.makedirs(BACKUP_DIR, exist_ok=True)
     tmp = os.path.join(BACKUP_DIR, f"msg_{mid}.db")
     try:
-        tf = await bot.get_file(doc.file_id); await bot.download_file(tf.file_path, tmp)
+        tf = await bot.get_file(row["file_id"]); await bot.download_file(tf.file_path, tmp)
         if name.lower().endswith(".dbenc"):
             if not (CRYPTO_OK and BACKUP_PASSWORD): await m.answer("❌ Нужен BACKUP_PASSWORD."); return
             dec = tmp + ".dec"; decrypt_file(tmp, dec, BACKUP_PASSWORD); os.remove(tmp); tmp = dec
