@@ -3937,12 +3937,46 @@ async def setup_bot_commands():
                    (BotCommandScopeAllPrivateChats(), []), (BotCommandScopeChat(chat_id=ADMIN_ID), ac)):
         try: await bot.set_my_commands(cm, scope=sc)
         except Exception as e: log(f"commands {type(sc).__name__}:", e)
+async def startup_db_sync():
+    if BACKUP_CHAT_ID is None:
+        log("⚠️ Автосинк базы: BACKUP_CHAT_ID не задан")
+        return "no_channel"
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    tmp = os.path.join(BACKUP_DIR, f"startup_{int(time.time())}.db")
+    try:
+        got = await restore_from_telegram(tmp)
+    except Exception as e:
+        log("❌ startup_db_sync download:", e)
+        return "error"
+    if not got:
+        log("⚠️ Автосинк базы: закреплённый бэкап недоступен")
+        try: os.remove(tmp)
+        except Exception: pass
+        return "no_backup"
+    try:
+        local_ok = os.path.exists(DB_PATH) and os.path.getsize(DB_PATH) > 1000
+        if not local_ok:
+            for sfx in ("-wal", "-shm"):
+                try: os.remove(DB_PATH + sfx)
+                except Exception: pass
+            shutil.copy2(tmp, DB_PATH)
+            n = await inspect_backup(DB_PATH)
+            log(f"✅ База восстановлена из закрепа: {n} объявлений")
+            return "restored"
+        b_cnt = await inspect_backup(tmp)
+        added = await merge_backup(tmp)
+        log(f"✅ База сверена с закрепом: в бэкапе {b_cnt}, долито строк: {added}")
+        return "merged"
+    except Exception as e:
+        log("❌ startup_db_sync:", e)
+        return "error"
+    finally:
+        try: os.remove(tmp)
+        except Exception: pass
 async def on_startup(bot: Bot):
     global BOT_USERNAME
-    restored = False
-    if not os.path.exists(DB_PATH) or os.path.getsize(DB_PATH) < 1000:
-        restored = await restore_from_telegram(DB_PATH)
-        log("✅ Восстановлено" if restored else "⚠️ Чистая база")
+    mode = await startup_db_sync()
+    restored = (mode == "restored")
     await init_db(); await ensure_favorites_table(); await maybe_refill_staff(); await setup_bot_commands()
     await init_web_db(DB_PATH)
     BOT_USERNAME = (await bot.get_me()).username or ""
@@ -3957,7 +3991,15 @@ async def on_startup(bot: Bot):
                 async with db.execute("SELECT COUNT(*) FROM listings") as c: n = (await c.fetchone())[0]
             await bot.send_message(ADMIN_ID, f"♻️ База восстановлена.\nОбъявлений: {n}")
         except Exception: pass
-    await audit("🟢 Бот запущен" + (" (база восстановлена)" if restored else ""))
+    note = {"restored": " (база восстановлена из закрепа)", "merged": " (база сверена с закрепом)",
+            "no_backup": " (закреп недоступен!)", "no_channel": " (канал бэкапов не задан)", "error": ""}.get(mode, "")
+    await audit("🟢 Бот запущен" + note)
+    if mode in ("restored", "merged", "no_backup"):
+        try:
+            async with aiosqlite.connect(DB_PATH) as db:
+                async with db.execute("SELECT COUNT(*) FROM listings") as c: n = (await c.fetchone())[0]
+            await bot.send_message(ADMIN_ID, f"♻️ Старт базы: {mode}\nОбъявлений в базе: {n}")
+        except Exception: pass
 async def health_check(request):
     n = 0
     try:
@@ -4052,24 +4094,38 @@ async def unpin_loop():
         except Exception as e: log("unpin_loop:", e)
         await asyncio.sleep(60)
 async def backup_loop():
-    await asyncio.sleep(120)
+    await asyncio.sleep(60)
+    last_mtime = os.path.getmtime(DB_PATH) if os.path.exists(DB_PATH) else 0.0
+    changed_at = 0.0
+    last_backup = time.time()
     while True:
+        await asyncio.sleep(20)
         try:
-            if os.path.exists(DB_PATH) and BACKUP_CHAT_ID:
-                snap = await make_snapshot(); sp, enc = snap, None
-                try:
-                    cap = f"Автобэкап {utc_now():%Y-%m-%d %H:%M}"
-                    if BACKUP_PASSWORD and CRYPTO_OK:
-                        enc = snap + "enc"; encrypt_file(snap, enc, BACKUP_PASSWORD); sp = enc; cap += "\n🔐 AES-GCM"
-                    await send_backup_to_telegram(sp, cap)
-                finally:
-                    for p in (snap, enc):
-                        if p:
-                            try: os.remove(p)
-                            except Exception: pass
-                    _cleanup_backups()
-        except Exception as e: log("backup_loop:", e)
-        await asyncio.sleep(BACKUP_INTERVAL)
+            if not (os.path.exists(DB_PATH) and BACKUP_CHAT_ID):
+                continue
+            mt = os.path.getmtime(DB_PATH); now = time.time()
+            if mt != last_mtime:
+                last_mtime = mt; changed_at = now
+            due_change = changed_at and (now - changed_at >= 40) and (now - last_backup >= 90)
+            due_plan = (now - last_backup) >= BACKUP_INTERVAL
+            if not (due_change or due_plan):
+                continue
+            snap = await make_snapshot(); sp, enc = snap, None
+            try:
+                cap = f"Автобэкап {utc_now():%Y-%m-%d %H:%M}" + (" (после изменений)" if due_change else "")
+                if BACKUP_PASSWORD and CRYPTO_OK:
+                    enc = snap + "enc"; encrypt_file(snap, enc, BACKUP_PASSWORD); sp = enc; cap += "\n🔐 AES-GCM"
+                if await send_backup_to_telegram(sp, cap):
+                    last_backup = now; changed_at = 0.0
+                    log(cap)
+            finally:
+                for p in (snap, enc):
+                    if p:
+                        try: os.remove(p)
+                        except Exception: pass
+                _cleanup_backups()
+        except Exception as e:
+            log("backup_loop:", e)
 async def watchdog_loop():
     while True:
         await asyncio.sleep(300)
