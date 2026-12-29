@@ -2828,7 +2828,8 @@ async def inspect_backup(path):
         if not await _has_table(db, "listings"): raise ValueError("нет listings")
         async with db.execute("SELECT COUNT(*) FROM listings") as c: return (await c.fetchone())[0]
 async def merge_backup(path):
-    added = {"listings": 0, "users": 0, "subscriptions": 0, "favorites": 0, "chats": 0, "chat_messages": 0}    async with aiosqlite.connect(DB_PATH) as db:
+    added = {"listings": 0, "users": 0, "subscriptions": 0, "favorites": 0, "chats": 0, "chat_messages": 0}
+    async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("ATTACH DATABASE ? AS src", (path,))
         try:
             if await _has_table(db, "listings", "src"):
@@ -2855,7 +2856,7 @@ async def merge_backup(path):
                     async with db.execute("SELECT COUNT(*) FROM main.subscriptions") as c: b = (await c.fetchone())[0]
                     await db.execute(f"INSERT INTO main.subscriptions ({', '.join(sc)}) SELECT {', '.join('s.'+c for c in sc)} FROM src.subscriptions s WHERE NOT EXISTS (SELECT 1 FROM main.subscriptions m WHERE m.user_id=s.user_id AND LOWER(m.keyword)=LOWER(s.keyword))")
                     async with db.execute("SELECT COUNT(*) FROM main.subscriptions") as c: added["subscriptions"] = (await c.fetchone())[0]-b
-                        if await _has_table(db, "chats", "src"):
+            if await _has_table(db, "chats", "src"):
                 mc, scs = await _cols(db, "chats"), await _cols(db, "chats", "src")
                 sc = [c for c in ("listing_id","buyer_id","seller_id","created_at") if c in mc and c in scs]
                 if len(sc) >= 3:
