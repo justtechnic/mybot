@@ -1,13 +1,14 @@
-# ============ web_app.py v5 — кабинет + шапка с авторизацией ============
-import os, re, json, time, hmac, hashlib, secrets, html
+# ============ web_app.py v6 — кабинет, меню профиля, логотип, страница лота ============
+import os, re, io, json, time, hmac, hashlib, secrets, html
 from datetime import datetime, timedelta
 import aiosqlite
 from aiohttp import web
 
 SESS_DAYS = 30
+
 PAGE_CSS = '''
 *{box-sizing:border-box}
-.app{max-width:900px;margin:0 auto;padding:22px 14px 80px;color:#eef4ff;font:15.5px/1.6 "Manrope",system-ui,sans-serif}
+.app{max-width:960px;margin:0 auto;padding:22px 14px 90px;color:#eef4ff;font:15.5px/1.6 "Manrope",system-ui,sans-serif}
 .app a{color:#9fc9ff}
 .card{border:1px solid rgba(90,176,255,.22);background:rgba(255,255,255,.045);border-radius:18px;padding:18px;margin-bottom:13px}
 .card h2{margin:0 0 8px;font-size:19px}.card h3{margin:14px 0 8px;font-size:15px}
@@ -48,41 +49,144 @@ form.inline{display:inline}
 .okb{background:rgba(61,220,151,.15);border:1px solid rgba(61,220,151,.4);color:#b9f5da;border-radius:12px;padding:10px 13px;margin-bottom:11px;font-size:14px}
 .rev{border-left:3px solid #5ab0ff;padding:8px 12px;margin-bottom:9px;background:rgba(255,255,255,.04);border-radius:0 12px 12px 0}
 *{scrollbar-width:thin;scrollbar-color:#5ab0ff #0a1430}
-::-webkit-scrollbar{width:10px}::-webkit-scrollbar-track{background:#0a1430}
+::-webkit-scrollbar{width:10px;height:10px}::-webkit-scrollbar-track{background:#0a1430}
 ::-webkit-scrollbar-thumb{background:linear-gradient(180deg,#1533c9,#5ab0ff,#7ee0ff);border-radius:99px;border:3px solid #0a1430}
+::-webkit-scrollbar-thumb:hover{background:linear-gradient(180deg,#2f8bff,#7ee0ff)}
 '''
 
 AUTH_CSS = '''
-.jt-auth{margin-left:auto;display:inline-flex;align-items:center;position:relative;z-index:60}
-.jt-auth-btn,.jt-user summary{display:inline-flex;align-items:center;gap:7px;padding:9px 16px;border-radius:99px;
+.jt-auth{margin-left:auto;display:inline-flex;align-items:center;position:relative;z-index:70;flex:0 0 auto}
+.jt-auth-btn{display:inline-flex;align-items:center;gap:7px;padding:9px 16px;border-radius:99px;
 background:linear-gradient(92deg,#5ab0ff,#9fe8ff);color:#04122b !important;font-weight:800;font-size:14px;
-text-decoration:none;cursor:pointer;list-style:none;border:0;white-space:nowrap}
-.jt-user summary::-webkit-details-marker{display:none}
-.jt-user summary::after{content:"▾";font-size:12px}
-.jt-user[open] summary::after{content:"▴"}
-.jt-menu{position:absolute;right:0;top:calc(100% + 8px);min-width:236px;background:#0a1430;
-border:1px solid rgba(90,176,255,.4);border-radius:14px;padding:8px;z-index:999;box-shadow:0 12px 40px rgba(0,0,0,.55)}
-.jt-menu a{display:flex;gap:8px;align-items:center;padding:9px 12px;border-radius:10px;color:#eef4ff !important;
+text-decoration:none;cursor:pointer;border:0;white-space:nowrap;font-family:inherit;line-height:1.2}
+.jt-auth-btn:hover{filter:brightness(1.07)}
+.jt-auth-btn .jt-caret{font-size:11px;transition:transform .18s}
+.jt-auth-btn[aria-expanded="true"] .jt-caret{transform:rotate(180deg)}
+.jt-menu{position:fixed;z-index:2147483000;min-width:250px;max-width:min(320px,92vw);background:#0a1430;
+border:1px solid rgba(90,176,255,.45);border-radius:16px;padding:8px;box-shadow:0 18px 50px rgba(0,0,0,.6);
+opacity:0;transform:translateY(-6px);transition:opacity .16s ease,transform .16s ease;pointer-events:none}
+.jt-menu.open{opacity:1;transform:none;pointer-events:auto}
+.jt-menu a{display:flex;gap:9px;align-items:center;padding:10px 12px;border-radius:11px;color:#eef4ff !important;
 text-decoration:none;font-weight:700;font-size:14px}
 .jt-menu a:hover{background:rgba(90,176,255,.16)}
-.jt-rating{padding:9px 12px;color:#ffd79a;font-weight:800;font-size:13px;border-bottom:1px solid rgba(255,255,255,.08);margin-bottom:6px}
+.jt-menu .jt-rating{padding:10px 12px;color:#ffd79a;font-weight:800;font-size:13px;border-bottom:1px solid rgba(255,255,255,.09);margin-bottom:6px}
+.jt-menu .jt-out{color:#ffb3bb !important;border-top:1px solid rgba(255,255,255,.09);margin-top:6px;padding-top:12px}
 .btn:not(.ghost):not(.warn),a.btn:not(.ghost):not(.warn),button.btn:not(.ghost):not(.warn),
 .chip.on,.tabs a.on,.seg .on,.pill.top{color:#04122b !important;font-weight:800 !important}
 .btn.ghost,a.btn.ghost,button.ghost{color:#eef4ff !important;font-weight:700 !important}
-.btn.warn,a.btn.warn,button.warn{color:#ffffff !important;font-weight:800 !important}
+.btn.warn,a.btn.warn,button.warn{color:#fff !important;font-weight:800 !important}
 .btn .mut,a.btn .mut{color:inherit !important;opacity:.85}
-[class*="lightbox"],[id*="lightbox"],[class*="modal"],[id*="modal"],[class*="viewer"],[id*="viewer"]{background:rgba(3,6,16,.94)!important}
-[class*="lightbox"],[id*="lightbox"],[class*="modal"],[id*="modal"],[class*="viewer"],[id*="viewer"]{
-display:flex!important;align-items:center!important;justify-content:center!important;padding:16px!important}
-[class*="lightbox"] img,[id*="lightbox"] img,[class*="modal"] img,[id*="modal"] img,
-[class*="viewer"] img,[id*="viewer"] img,[class*="zoom"] img,[id*="zoom"] img{
-object-fit:contain!important;max-height:86vh!important;max-width:92vw!important;width:auto!important;height:auto!important;
-position:static!important;transform:none!important;margin:auto!important;border-radius:12px!important;top:auto!important;left:auto!important}
-@media(max-width:640px){.jt-auth{margin-left:0}.jt-menu{right:auto;left:0}}
+nav .b img,.brand img,.jt-logo{width:28px;height:28px;object-fit:contain;border-radius:7px;display:inline-block;vertical-align:middle}
+'''
+
+LOT_CSS = '''
+.lotwrap{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:18px}
+@media(max-width:820px){.lotwrap{grid-template-columns:1fr}}
+.gal{border:1px solid rgba(90,176,255,.22);border-radius:18px;overflow:hidden;background:rgba(255,255,255,.04)}
+.gal-main{position:relative;aspect-ratio:4/3;display:flex;align-items:center;justify-content:center;background:#08102a;cursor:zoom-in}
+.gal-main img{width:100%;height:100%;object-fit:contain;display:block}
+.gal-count{position:absolute;right:10px;bottom:10px;background:rgba(4,10,26,.8);border:1px solid rgba(255,255,255,.16);
+color:#eef4ff;font-size:12px;font-weight:800;padding:4px 10px;border-radius:99px}
+.thumbs{display:flex;gap:8px;padding:10px;overflow-x:auto}
+.thumbs button{flex:0 0 auto;width:72px;height:56px;padding:0;border-radius:10px;overflow:hidden;cursor:pointer;
+border:2px solid transparent;background:#0b1430}
+.thumbs button.on{border-color:#5ab0ff}
+.thumbs img{width:100%;height:100%;object-fit:cover;display:block}
+.price{font-size:34px;font-weight:800;background:linear-gradient(92deg,#5ab0ff,#9fe8ff);-webkit-background-clip:text;background-clip:text;color:transparent;margin:2px 0 8px}
+.meta{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.meta span{padding:5px 11px;border-radius:99px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);font-size:12.5px;font-weight:700;color:#c6d6f5}
+.desc{white-space:pre-wrap;color:#dbe6ff;margin:12px 0}
+.seller{display:flex;align-items:center;gap:12px;padding:14px;border-radius:15px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.1);margin-top:12px}
+.seller .av{width:44px;height:44px;border-radius:50%;background:linear-gradient(140deg,#1533c9,#5ab0ff);display:flex;align-items:center;justify-content:center;font-weight:800;color:#fff}
+.lb{position:fixed;inset:0;z-index:2147483200;background:rgba(3,6,16,.96);display:none;align-items:center;justify-content:center;padding:18px}
+.lb.open{display:flex}
+.lb img{max-width:94vw;max-height:86vh;width:auto;height:auto;object-fit:contain;border-radius:12px;box-shadow:0 24px 80px rgba(0,0,0,.7)}
+.lb-x,.lb-p,.lb-n{position:absolute;border:1px solid rgba(255,255,255,.2);background:rgba(10,20,48,.85);color:#eef4ff;
+width:46px;height:46px;border-radius:50%;font-size:20px;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.lb-x{top:16px;right:16px}.lb-p{left:14px;top:50%;transform:translateY(-50%)}.lb-n{right:14px;top:50%;transform:translateY(-50%)}
+.lb-x:hover,.lb-p:hover,.lb-n:hover{background:#2f8bff;color:#04122b}
+'''
+
+MENU_JS = '''
+(function(){
+  var btn=document.getElementById('jtUserBtn'),menu=document.getElementById('jtUserMenu');
+  if(!btn||!menu)return;
+  document.body.appendChild(menu);
+  function place(){
+    var r=btn.getBoundingClientRect(),w=menu.offsetWidth||260,h=menu.offsetHeight||300;
+    var left=Math.min(Math.max(8,r.right-w),window.innerWidth-w-8);
+    var top=r.bottom+8;
+    if(top+h>window.innerHeight-8)top=Math.max(8,r.top-h-8);
+    menu.style.left=left+'px';menu.style.top=top+'px';
+  }
+  function open(){menu.hidden=false;place();requestAnimationFrame(function(){menu.classList.add('open')});btn.setAttribute('aria-expanded','true')}
+  function close(){menu.classList.remove('open');btn.setAttribute('aria-expanded','false');setTimeout(function(){if(!menu.classList.contains('open'))menu.hidden=true},170)}
+  btn.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();menu.classList.contains('open')?close():open()});
+  document.addEventListener('click',function(e){if(!menu.contains(e.target)&&e.target!==btn&&!btn.contains(e.target))close()});
+  document.addEventListener('keydown',function(e){if(e.key==='Escape')close()});
+  window.addEventListener('resize',function(){if(menu.classList.contains('open'))place()});
+  window.addEventListener('scroll',function(){if(menu.classList.contains('open'))place()},{passive:true});
+})();
+'''
+
+PUB_JS = '''
+(function(){
+  var AUTH=__AUTH__;
+  var target=AUTH?'/new':'/login?reason=required';
+  var re=/размест|опублик|выстав|бесплатно/i;
+  document.addEventListener('click',function(e){
+    var el=e.target.closest?e.target.closest('a,button,[role="button"],[onclick]'):null;
+    if(!el)return;
+    var txt=(el.textContent||'').trim();
+    if(!re.test(txt))return;
+    var href=el.getAttribute('href')||'',oc=el.getAttribute('onclick')||'',dh=el.getAttribute('data-href')||'';
+    if(href.indexOf('/new')===0||href.indexOf('/login')===0)return;
+    if(!/t\\.me\\//.test(href+oc+dh))return;
+    e.preventDefault();e.stopPropagation();
+    window.location.href=target;
+  },true);
+})();
+'''
+
+LOT_JS = '''
+(function(){
+  var imgs=__IMGS__,i=0;
+  var main=document.getElementById('galMain'),img=document.getElementById('galImg'),cnt=document.getElementById('galCount');
+  var lb=document.getElementById('lb'),lbImg=document.getElementById('lbImg');
+  var thumbs=document.querySelectorAll('.thumbs button');
+  function show(n){
+    if(!imgs.length)return;
+    i=(n+imgs.length)%imgs.length;
+    if(img)img.src=imgs[i];
+    if(cnt)cnt.textContent=(i+1)+' / '+imgs.length;
+    thumbs.forEach(function(b,k){b.classList.toggle('on',k===i)});
+    if(lb.classList.contains('open'))lbImg.src=imgs[i];
+  }
+  thumbs.forEach(function(b,k){b.addEventListener('click',function(){show(k)})});
+  if(main)main.addEventListener('click',function(){if(!imgs.length)return;lbImg.src=imgs[i];lb.classList.add('open');document.body.style.overflow='hidden'});
+  function close(){lb.classList.remove('open');document.body.style.overflow=''}
+  lb.addEventListener('click',function(e){if(e.target===lb||e.target===lbImg)close()});
+  document.getElementById('lbX').addEventListener('click',close);
+  document.getElementById('lbP').addEventListener('click',function(e){e.stopPropagation();show(i-1)});
+  document.getElementById('lbN').addEventListener('click',function(e){e.stopPropagation();show(i+1)});
+  document.addEventListener('keydown',function(e){
+    if(!lb.classList.contains('open'))return;
+    if(e.key==='Escape')close();
+    if(e.key==='ArrowLeft')show(i-1);
+    if(e.key==='ArrowRight')show(i+1);
+  });
+  show(0);
+})();
 '''
 
 NO_DUP_HTML = ("<div class='err'>⚠️ Дублировать одно и то же объявление или пересоздавать его заново нельзя. "
                "Можно только продлить, снять, поднять в топ (закреп) или отредактировать.</div>")
+
+LOGO_PATHS = ("/logo-mark", "/logo.png", "/logo.jpg", "/logo.svg", "/brand-og.png",
+              "/favicon.ico", "/apple-touch-icon.png", "/logo.webp")
+PUB_WORDS = re.compile(r"размест|опублик|выстав|бесплатно", re.I)
+ANCHOR_RE = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.I | re.S)
+LOT_PATH_RE = re.compile(r"^/lot/(\d+)/?$")
 
 
 def _e(s):
@@ -106,7 +210,7 @@ def page(title, body, user=None, tab=""):
             f"<a href='/me?tab={k}' class='{'on' if tab == k else ''}'>{n}</a>" for k, n in items) + \
             "<a href='/new'>＋ Опубликовать</a><a href='/'>Витрина</a><a href='/logout'>Выйти</a></div>"
     else:
-        tabs = "<div class='tabs'><a href='/'>← Витрина</a><a href='/login'>Войти</a></div>"
+        tabs = "<div class='tabs'><a href='/'>← Витрина</a><a href='/login?reason=required'>Войти</a></div>"
     return ("<!doctype html><html lang='ru'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'><meta name='robots' content='noindex,nofollow'>"
             f"<title>{_e(title)} — JustTrade</title><link rel='icon' href='/logo-mark'><style>{PAGE_CSS}{AUTH_CSS}</style>"
@@ -134,6 +238,7 @@ async def init_web_db(db_path):
         await db.execute("CREATE TABLE IF NOT EXISTS web_pending(token TEXT PRIMARY KEY, user_id INTEGER, status TEXT DEFAULT 'NEW', created_at TEXT, expires_at TEXT)")
         await db.execute("CREATE TABLE IF NOT EXISTS site_drafts(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, data TEXT, status TEXT DEFAULT 'NEW', created_at TEXT)")
         await db.execute("CREATE TABLE IF NOT EXISTS site_photos(id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT, owner_id INTEGER, idx INTEGER, data BLOB, mime TEXT)")
+        await db.execute("CREATE TABLE IF NOT EXISTS site_assets(key TEXT PRIMARY KEY, data BLOB, mime TEXT, updated_at TEXT)")
         await db.execute("CREATE TABLE IF NOT EXISTS chats(id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id INTEGER, buyer_id INTEGER, seller_id INTEGER, created_at TEXT, UNIQUE(listing_id, buyer_id))")
         await db.execute("CREATE TABLE IF NOT EXISTS chat_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, sender TEXT, text TEXT, created_at TEXT, tg_message_id INTEGER)")
         await db.execute("CREATE TABLE IF NOT EXISTS web_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, delta INTEGER, reason TEXT, created_at TEXT)")
@@ -146,6 +251,27 @@ async def init_web_db(db_path):
         await db.commit()
 
 
+async def save_asset(db_path, key, data, mime):
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute("CREATE TABLE IF NOT EXISTS site_assets(key TEXT PRIMARY KEY, data BLOB, mime TEXT, updated_at TEXT)")
+        await db.execute("INSERT OR REPLACE INTO site_assets (key, data, mime, updated_at) VALUES (?,?,?,?)",
+                         (key, data, mime, _now()))
+        await db.commit()
+
+
+async def get_asset(db_path, key):
+    try:
+        async with aiosqlite.connect(db_path) as db:
+            async with db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='site_assets'") as c:
+                if not await c.fetchone():
+                    return None
+            async with db.execute("SELECT data, mime, updated_at FROM site_assets WHERE key=?", (key,)) as c:
+                r = await c.fetchone()
+        return (bytes(r[0]), r[1], r[2]) if r else None
+    except Exception:
+        return None
+
+
 async def get_site_photos(db_path, owner, owner_id):
     try:
         async with aiosqlite.connect(db_path) as db:
@@ -156,6 +282,17 @@ async def get_site_photos(db_path, owner, owner_id):
                 return [(bytes(r[0]), r[1]) for r in await c.fetchall()]
     except Exception:
         return []
+
+
+async def _logo(app):
+    a = await get_asset(app["web_db"], "logo")
+    if a:
+        return a
+    for p, mime in (("logo.png", "image/png"), (os.getenv("MAIN_MENU_PHOTO", "logo.jpg"), "image/jpeg"), ("logo.jpg", "image/jpeg")):
+        if p and os.path.exists(p):
+            mt = "image/png" if p.lower().endswith(".png") else mime
+            return (open(p, "rb").read(), mt, str(int(os.path.getmtime(p))))
+    return None
 
 
 def _secret(bot):
@@ -195,9 +332,18 @@ async def current_user(app, request):
         return None
 
 
-async def bot_link(app, param=""):
+async def _bot_username(app):
+    u = app.get("web_bot_username")
+    if u:
+        return u
     me = await app["web_bot"].get_me()
-    return f"https://t.me/{me.username}" + (f"?start={param}" if param else "")
+    app["web_bot_username"] = me.username or ""
+    return app["web_bot_username"]
+
+
+async def bot_link(app, param=""):
+    un = await _bot_username(app)
+    return f"https://t.me/{un}" + (f"?start={param}" if param else "")
 
 
 async def _nick(app, uid):
@@ -222,60 +368,6 @@ async def _rating(app, uid):
         return (round(r[0], 1) if r and r[0] else 0.0), (r[1] if r else 0)
     except Exception:
         return 0.0, 0
-
-
-async def _auth_snippet(app, uid):
-    if not uid:
-        return '<div class="jt-auth"><a class="jt-auth-btn" href="/login">🔐 Авторизация</a></div>'
-    nick = await _nick(app, uid)
-    avg, cnt = await _rating(app, uid)
-    rating = f"⭐ {avg} ({cnt} отзывов)" if cnt else "⭐ Пока нет отзывов"
-    return ('<div class="jt-auth"><details class="jt-user"><summary>👤 ' + _e(nick) + '</summary>'
-            '<div class="jt-menu">'
-            f'<div class="jt-rating">{rating}</div>'
-            '<a href="/me">🥷 Профиль</a>'
-            '<a href="/me?tab=fav">⭐️ Избранное</a>'
-            '<a href="/new">＋ Опубликовать объявление</a>'
-            '<a href="/me?tab=reviews">💬 Отзывы и рейтинг</a>'
-            '<a href="/me?tab=subs">🔔 Подписки</a>'
-            '<a href="/logout">🚪 Выйти</a>'
-            '</div></details></div>')
-
-
-def _logo_fallback(request, resp):
-    if request.path.startswith("/logo") or request.path == "/brand-og.png":
-        if resp.status >= 400:
-            for p, mime in ((os.getenv("MAIN_MENU_PHOTO", "logo.jpg"), "image/jpeg"),
-                            ("logo.png", "image/png"), ("logo.jpg", "image/jpeg")):
-                if p and os.path.exists(p):
-                    mt = "image/png" if p.lower().endswith(".png") else mime
-                    return web.Response(body=open(p, "rb").read(), content_type=mt,
-                                        headers={"Cache-Control": "public, max-age=3600"})
-    return resp
-
-
-@web.middleware
-async def auth_middleware(request, handler):
-    resp = await handler(request)
-    try:
-        resp = _logo_fallback(request, resp)
-        if not isinstance(resp, web.Response) or resp.content_type != "text/html":
-            return resp
-        body = resp.text
-        if not body or "jt-auth" in body:
-            return resp
-        uid = await current_user(request.app, request)
-        snippet = await _auth_snippet(request.app, uid)
-        if "</nav>" in body:
-            body = body.replace("</nav>", snippet + "</nav>", 1)
-        else:
-            body = re.sub(r"(<body[^>]*>)", lambda m: m.group(1) + snippet, body, count=1)
-        style = "<style>" + AUTH_CSS + "</style>"
-        body = body.replace("</head>", style + "</head>", 1) if "</head>" in body else style + body
-        resp.text = body
-    except Exception:
-        pass
-    return resp
 
 
 async def bal(app, uid):
@@ -304,12 +396,225 @@ async def ledger(app, uid):
             return await c.fetchall()
 
 
+def _auth_button(uid, nick):
+    if not uid:
+        return '<div class="jt-auth"><a class="jt-auth-btn" href="/login?reason=required">🔐 Авторизация</a></div>'
+    return ('<div class="jt-auth"><button class="jt-auth-btn" type="button" id="jtUserBtn" '
+            'aria-haspopup="true" aria-expanded="false">👤 ' + _e(nick) + ' <span class="jt-caret">▾</span></button></div>')
+
+
+def _auth_panel(avg, cnt):
+    rating = f"⭐ {avg} · {cnt} отзывов" if cnt else "⭐ Пока нет отзывов"
+    return ('<div class="jt-menu" id="jtUserMenu" role="menu" hidden>'
+            f'<div class="jt-rating">{rating}</div>'
+            '<a href="/me">🥷 Профиль</a>'
+            '<a href="/new">＋ Опубликовать объявление</a>'
+            '<a href="/me?tab=lots">📚 Мои объявления</a>'
+            '<a href="/me?tab=fav">⭐️ Избранное</a>'
+            '<a href="/me?tab=reviews">💬 Отзывы и рейтинг</a>'
+            '<a href="/me?tab=subs">🔔 Подписки</a>'
+            '<a href="/me?tab=balance">📦 Баланс постов</a>'
+            '<a class="jt-out" href="/logout">🚪 Выйти</a>'
+            '</div><script>' + MENU_JS + '</script>')
+
+
+def _rewrite_publish(body, uname, authed):
+    target = "/new" if authed else "/login?reason=required"
+    if uname:
+        body = re.sub(r"https://t\.me/" + re.escape(uname) + r"\?start=(?:publish|pub_free|pub_paid|new)[^\"'\s<>]*", target, body)
+
+    def repl(m):
+        attrs, inner = m.group(1), m.group(2)
+        if "t.me/" not in attrs:
+            return m.group(0)
+        if not PUB_WORDS.search(re.sub(r"<[^>]+>", " ", inner)):
+            return m.group(0)
+        attrs = re.sub(r"href\s*=\s*([\"'])[^\"']*\1", 'href="' + target + '"', attrs, count=1)
+        attrs = re.sub(r"onclick\s*=\s*([\"']).*?\1", "", attrs, flags=re.S)
+        return "<a" + attrs + ">" + inner + "</a>"
+
+    body = ANCHOR_RE.sub(repl, body)
+    for a, b in (("Разместить своё", "Опубликовать"), ("Разместить", "Опубликовать"),
+                 ("Выставить бесплатно", "Опубликовать бесплатно"), ("Выставить", "Опубликовать"),
+                 ("выставить", "опубликовать")):
+        body = body.replace(a, b)
+    return body
+
+
+def _fix_logo_markup(body, ver):
+    body = re.sub(r"(src=[\"'])(/logo-mark|/logo\.png|/logo\.jpg|/logo\.svg|/brand-og\.png)([\"'])",
+                  lambda m: m.group(1) + m.group(2) + "?v=" + ver + m.group(3), body)
+    body = re.sub(r'(<a[^>]*class="[^"]*\bb\b[^"]*"[^>]*>)(?!\s*<img)',
+                  lambda m: m.group(1) + '<img class="jt-logo" src="/logo-mark?v=' + ver + '" alt="JustTrade">', body, count=1)
+    return body
+
+
+@web.middleware
+async def site_middleware(request, handler):
+    app = request.app
+    path = request.path
+
+    if path in LOGO_PATHS:
+        a = await _logo(app)
+        if a:
+            data, mime, ver = a
+            return web.Response(body=data, content_type=mime,
+                                headers={"Cache-Control": "public, max-age=300", "ETag": '"' + str(ver) + '"'})
+
+    m = LOT_PATH_RE.match(path)
+    if m:
+        return await _lot_page(request, int(m.group(1)))
+
+    resp = await handler(request)
+    try:
+        if not isinstance(resp, web.Response) or resp.content_type != "text/html":
+            return resp
+        body = resp.text
+        if not body or "jtUserMenu" in body or "jt-auth-btn" in body:
+            return resp
+        uid = await current_user(app, request)
+        nick = await _nick(app, uid) if uid else ""
+        avg, cnt = await _rating(app, uid) if uid else (0.0, 0)
+        uname = await _bot_username(app)
+        logo = await _logo(app)
+        ver = str(logo[2]) if logo else "0"
+
+        body = _rewrite_publish(body, uname, bool(uid))
+        if logo:
+            body = _fix_logo_markup(body, ver)
+
+        btn = _auth_button(uid, nick)
+        if "</nav>" in body:
+            body = body.replace("</nav>", btn + "</nav>", 1)
+        elif "</header>" in body:
+            body = body.replace("</header>", btn + "</header>", 1)
+        else:
+            body = re.sub(r"(<body[^>]*>)", lambda mm: mm.group(1) + '<div style="position:fixed;top:10px;right:12px;z-index:2147482000">' + btn + '</div>', body, count=1)
+
+        tail = "<style>" + AUTH_CSS + "</style>"
+        if uid:
+            tail += _auth_panel(avg, cnt)
+        tail += "<script>" + PUB_JS.replace("__AUTH__", "true" if uid else "false") + "</script>"
+        body = body.replace("</body>", tail + "</body>", 1) if "</body>" in body else body + tail
+        resp.text = body
+    except Exception:
+        pass
+    return resp
+
+
+async def _lot_page(request, lid):
+    app = request.app
+    uid = await current_user(app, request)
+    async with aiosqlite.connect(app["web_db"]) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM listings WHERE id=?", (lid,)) as c:
+            l = await c.fetchone()
+        if not l:
+            return web.Response(text=page("Не найдено", "<div class='err'>Объявление не найдено.</div>"
+                                          "<div class='row'><a class='btn' href='/'>На витрину</a></div>", user=uid),
+                                status=404, content_type="text/html", charset="utf-8")
+        async with db.execute("SELECT 1 FROM favorites WHERE user_id=? AND listing_id=?", (uid or 0, lid)) as c:
+            fav = bool(await c.fetchone())
+    site_ph = await get_site_photos(app["web_db"], "listing", lid)
+    tg_ph = [p for p in (l["photos"] or "").split(",") if p]
+    imgs = [f"/sitephoto/listing/{lid}/{i}" for i in range(len(site_ph))] + [f"/tgphoto/{p}" for p in tg_ph]
+    st = l["status"]
+    badge = {"ACTIVE": ("ok", "✅ Актуально"), "RESERVED": ("wait", "🔒 Зарезервировано"),
+             "SOLD": ("sold", "❌ Продано / снято"), "PENDING_MODERATION": ("wait", "🕓 На модерации"),
+             "REJECTED": ("sold", "⛔ Отклонено")}.get(st, ("wait", st))
+    nick = await _nick(app, l["user_id"])
+    avg, cnt = await _rating(app, l["user_id"])
+    own = uid == l["user_id"]
+    base = _base(request)
+    exp = (l["expires_at"] or "")[:10]
+    created = (l["created_at"] or "")[:10]
+
+    gal = ("<div class='gal'><div class='gal-main' id='galMain'>"
+           + (f"<img id='galImg' src='{_e(imgs[0])}' alt='{_e(l['model'])}'>" if imgs else "<div class='mut' style='padding:40px'>Фото нет</div>")
+           + (f"<div class='gal-count' id='galCount'>1 / {len(imgs)}</div>" if imgs else "") + "</div>")
+    if len(imgs) > 1:
+        gal += "<div class='thumbs'>" + "".join(
+            f"<button type='button'><img src='{_e(u)}' alt=''></button>" for u in imgs) + "</div>"
+    gal += "</div>"
+
+    acts = ""
+    if not own and st in ("ACTIVE", "RESERVED"):
+        acts += f"<a class='btn' href='/lot/{lid}/chat'>💬 Написать продавцу</a>"
+        acts += (f"<form class='inline' method='post' action='/act'><input type='hidden' name='action' value='favdel'><input type='hidden' name='lid' value='{lid}'>"
+                 f"<button class='btn ghost'>★ В избранном</button></form>") if fav else \
+                (f"<form class='inline' method='post' action='/act'><input type='hidden' name='action' value='favadd'><input type='hidden' name='lid' value='{lid}'>"
+                 f"<button class='btn ghost'>⭐️ В избранное</button></form>")
+    if own:
+        acts += f"<a class='btn' href='/edit/{lid}'>✏️ Редактировать</a><a class='btn ghost' href='/me?tab=lots'>📚 Мои объявления</a>"
+    if l["channel"] and l["message_id"]:
+        acts += f"<a class='btn ghost' href='https://t.me/{str(l['channel']).lstrip('@')}/{l['message_id']}' target='_blank' rel='noopener'>🔗 В канале</a>"
+
+    banner = ""
+    if st == "SOLD":
+        banner = "<div class='err'>Объявление снято с публикации или продано. Информация сохранена для истории.</div>"
+    elif st == "PENDING_MODERATION":
+        banner = "<div class='okb'>Объявление на модерации — скоро появится в каналах.</div>"
+    elif st == "REJECTED":
+        banner = "<div class='err'>Объявление отклонено модерацией.</div>"
+
+    tags = " ".join(x for x in (l["section"], l["category"], l["subcategory"]) if x)
+    body = (banner + "<div class='lotwrap'><div>" + gal + "</div><div>"
+            f"<div class='meta'><span class='pill {badge[0]}'>{badge[1]}</span>"
+            + (" <span class='pill top'>🔥 ТОП</span>" if l["is_promoted"] else "")
+            + f"<span>#{lid}</span></div>"
+            f"<h1 style='margin:6px 0;font-size:26px;line-height:1.25'>{_e(l['model'])}</h1>"
+            f"<div class='price'>{_e(l['price'])} ₽</div>"
+            f"<div class='meta'><span>🇷🇺 {_e(l['city'] or '—')}</span><span>🚛 {_e(l['delivery'] or '—')}</span>"
+            f"<span>🗂 {_e(tags)}</span>"
+            + (f"<span>💾 {_e(l['memory'])}</span>" if l["memory"] and l["memory"] != "—" else "")
+            + f"<span>📅 {created}</span>" + (f"<span>⏳ до {exp}</span>" if exp else "") + "</div>"
+            f"<div class='desc'>{_e(l['description'])}</div>"
+            f"<div class='seller'><div class='av'>{_e((nick or '?')[:1].upper())}</div><div><b>{_e(nick)}</b>"
+            f"<div class='mut'>⭐ {avg} · {cnt} отзывов</div></div>"
+            f"<a class='btn sm ghost' style='margin-left:auto' href='tg://user?id={l['user_id']}'>Telegram</a></div>"
+            f"<div class='row'>{acts}</div>"
+            + (NO_DUP_HTML if own else "")
+            + "</div></div>"
+            "<div class='lb' id='lb'><button class='lb-x' id='lbX' type='button'>✕</button>"
+            "<button class='lb-p' id='lbP' type='button'>‹</button><img id='lbImg' alt=''>"
+            "<button class='lb-n' id='lbN' type='button'>›</button></div>")
+
+    html_out = page(l["model"], body, user=uid)
+    html_out = html_out.replace("</head>", "<style>" + LOT_CSS + "</style>"
+                                + f"<link rel='canonical' href='{base}/lot/{lid}'>"
+                                + (f"<meta property='og:image' content='{base}{imgs[0]}'>" if imgs else "")
+                                + f"<meta property='og:title' content='{_e(l['model'])} — {_e(l['price'])} ₽'>"
+                                + "</head>", 1)
+    html_out = html_out.replace("</body>", "<script>" + LOT_JS.replace("__IMGS__", json.dumps(imgs)) + "</script></body>", 1)
+    return web.Response(text=html_out, content_type="text/html", charset="utf-8")
+
+
+@safe_handler
+async def r_tgphoto(request):
+    app = request.app
+    fid = request.match_info["fid"]
+    cache = app.setdefault("tg_photo_cache", {})
+    if fid in cache:
+        data, mime = cache[fid]
+        return web.Response(body=data, content_type=mime, headers={"Cache-Control": "public, max-age=86400"})
+    bot = app["web_bot"]
+    f = await bot.get_file(fid)
+    buf = io.BytesIO()
+    await bot.download_file(f.file_path, destination=buf)
+    data = buf.getvalue()
+    mime = "image/png" if (f.file_path or "").lower().endswith(".png") else "image/jpeg"
+    if len(cache) > 300:
+        cache.clear()
+    cache[fid] = (data, mime)
+    return web.Response(body=data, content_type=mime, headers={"Cache-Control": "public, max-age=86400"})
+
+
 @safe_handler
 async def r_login(request):
     app = request.app
     if await current_user(app, request):
         raise web.HTTPFound("/me")
-    me = await app["web_bot"].get_me()
+    un = await _bot_username(app)
     reason = request.query.get("reason", "")
     notice = "<div class='okb'>Для публикации объявлений нужно авторизоваться через Telegram.</div>" if reason == "required" else ""
     body = (notice + "<div class='card'><h2>Вход через Telegram</h2>"
@@ -318,7 +623,7 @@ async def r_login(request):
             "<li>Нажмите «Продолжить в Telegram».</li>"
             "<li>В боте нажмите «✅ Это я — войти на сайт» — это подтверждение.</li>"
             "<li>Сайт запомнит вас на 30 дней, повторный вход не потребуется.</li></ol>"
-            f"<div class='row'><a class='btn' href='https://t.me/{_e(me.username)}?start=web_login'>✈️ Продолжить в Telegram</a>"
+            f"<div class='row'><a class='btn' href='https://t.me/{_e(un)}?start=web_login'>✈️ Продолжить в Telegram</a>"
             "<a class='btn ghost' href='/'>На главную</a></div></div>")
     return web.Response(text=page("Вход", body), content_type="text/html", charset="utf-8")
 
@@ -409,6 +714,10 @@ def _lot_row(l):
     pill = {"ACTIVE": ("ok", "активно"), "RESERVED": ("wait", "резерв"), "SOLD": ("sold", "продано"),
             "PENDING_MODERATION": ("wait", "модерация"), "REJECTED": ("sold", "отклонено")}.get(st, ("wait", st))
     img = f"/sitephoto/listing/{l['id']}/0"
+    if not l["photos"]:
+        pass
+    else:
+        img = f"/tgphoto/{l['photos'].split(',')[0]}"
     top = " <span class='pill top'>🔥 ТОП</span>" if l["is_promoted"] else ""
     a = [f"<span class='pill {pill[0]}'>{pill[1]}</span>{top}",
          f"<a class='btn sm ghost' href='/lot/{l['id']}'>Открыть</a>"]
@@ -456,7 +765,7 @@ async def r_me(request):
                 f"<div class='card'><h2>Последние объявления</h2>{NO_DUP_HTML}{''.join(_lot_row(l) for l in lots[:5]) or '<p class=mut>Пока пусто.</p>'}</div>")
     elif tab == "lots":
         lots = await _my_lots(app, uid)
-        body = (NO_DUP_HTML + f"<div class='card'><h2>Мои объявления</h2>{''.join(_lot_row(l) for l in lots) or '<p class=mut>Пока пусто.</p>'}</div>")
+        body = NO_DUP_HTML + f"<div class='card'><h2>Мои объявления</h2>{''.join(_lot_row(l) for l in lots) or '<p class=mut>Пока пусто.</p>'}</div>"
     elif tab == "chats":
         async with aiosqlite.connect(app["web_db"]) as db:
             db.row_factory = aiosqlite.Row
@@ -530,10 +839,11 @@ async def r_me(request):
 async def r_act(request):
     app = request.app
     uid = await current_user(app, request)
-    if not uid: raise web.HTTPFound("/login")
+    if not uid: raise web.HTTPFound("/login?reason=required")
     form = await request.post()
     act = form.get("action", "")
     lid = int(form.get("lid", 0) or 0)
+    back = request.headers.get("Referer") or "/me"
     msg, err = "", ""
 
     async def lot():
@@ -578,6 +888,10 @@ async def r_act(request):
                 await app["web_pin"](dict(l)); msg = "🚀 В топе на 7 дней, списан 1 пост."
             else:
                 err = "Не хватает постов на балансе. Пополните в Telegram."
+    elif act == "favadd" and lid:
+        async with aiosqlite.connect(app["web_db"]) as db:
+            await db.execute("INSERT OR IGNORE INTO favorites (user_id, listing_id, created_at) VALUES (?,?,?)", (uid, lid, _now())); await db.commit()
+        msg = "⭐️ Добавлено в избранное."
     elif act == "favdel" and lid:
         async with aiosqlite.connect(app["web_db"]) as db:
             await db.execute("DELETE FROM favorites WHERE user_id=? AND listing_id=?", (uid, lid)); await db.commit()
@@ -631,9 +945,9 @@ async def r_act(request):
                 else:
                     err = "Чат не найден."
     if err:
-        body = f"<div class='err'>{_e(err)}</div><div class='row'><a class='btn ghost' href='/me'>В кабинет</a></div>"
+        body = f"<div class='err'>{_e(err)}</div><div class='row'><a class='btn ghost' href='{_e(back)}'>Назад</a><a class='btn ghost' href='/me'>В кабинет</a></div>"
     else:
-        body = f"<div class='okb'>{_e(msg)}</div><div class='row'><a class='btn' href='/me'>В кабинет</a><a class='btn ghost' href='/me?tab=lots'>Мои объявления</a></div>"
+        body = f"<div class='okb'>{_e(msg)}</div><div class='row'><a class='btn' href='{_e(back)}'>Продолжить</a><a class='btn ghost' href='/me'>В кабинет</a></div>"
     return web.Response(text=page("Готово", body, user=uid), content_type="text/html", charset="utf-8")
 
 
@@ -810,7 +1124,8 @@ async def r_new_post(request):
             await db.execute("INSERT INTO site_photos (owner, owner_id, idx, data, mime) VALUES (?,?,?,?,?)", ("listing", lid, i, b, mime))
         await db.commit()
     await send_moderation_card(app, lid, uid)
-    return web.Response(text=page("Готово", "<div class='okb'>Отправлено на модерацию.</div><div class='row'><a class='btn' href='/me?tab=lots'>Мои объявления</a><a class='btn ghost' href='/new'>Ещё одно</a></div>", user=uid),
+    return web.Response(text=page("Готово", f"<div class='okb'>Отправлено на модерацию. Страница объявления: <a href='/lot/{lid}'>/lot/{lid}</a></div>"
+                                  "<div class='row'><a class='btn' href='/me?tab=lots'>Мои объявления</a><a class='btn ghost' href='/new'>Ещё одно</a></div>", user=uid),
                         content_type="text/html", charset="utf-8")
 
 
@@ -908,6 +1223,7 @@ def setup_web(app, db_path, bot, admin_id, rebuild_caption, pin_first_posts, unp
     app.router.add_get("/stats/{lid}", r_stats); app.router.add_get("/schats/{cid}", r_schats)
     app.router.add_get("/new", r_new_get); app.router.add_post("/new", r_new_post)
     app.router.add_get("/sitephoto/{owner}/{oid}/{idx}", r_sitephoto)
+    app.router.add_get("/tgphoto/{fid}", r_tgphoto)
     app.router.add_get("/lot/{lid}/chat", r_chat); app.router.add_get("/api/chat/{cid}", r_chat_poll)
     app.router.add_post("/api/chat/{cid}", r_chat_send)
-    app.middlewares.append(auth_middleware)
+    app.middlewares.append(site_middleware)

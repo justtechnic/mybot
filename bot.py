@@ -30,7 +30,7 @@ from seo_verify import setup_seo
 from brand import setup_brand
 from seo_boost import setup_seo_boost
 from region_page import setup_region
-from web_app import setup_web, init_web_db, get_site_photos, send_moderation_card
+from web_app import setup_web, init_web_db, get_site_photos, send_moderation_card, save_asset, get_asset
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     CRYPTO_OK = True
@@ -176,6 +176,8 @@ class NewsEdit(StatesGroup):
     waiting_text = State(); waiting_photo = State()
 class LotEdit(StatesGroup):
     waiting_value = State()
+class LogoEdit(StatesGroup):
+    waiting_photo = State()
 class ReviewEdit(StatesGroup):
     waiting_text = State()
 
@@ -3543,6 +3545,121 @@ async def chat_seller_reply(m):
                          (r["chat_id"], "seller", (m.text or "")[:500], utc_now().isoformat()))
         await db.commit()
     await m.answer("✅ Передано покупателю на сайте.")
+async def _save_logo_bytes(raw):
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(raw)).convert("RGBA")
+        im.thumbnail((1024, 1024))
+        bg = Image.new("RGBA", im.size, (0, 0, 0, 0))
+        bg.alpha_composite(im)
+        buf = io.BytesIO(); bg.save(buf, "PNG")
+        data = buf.getvalue(); mime = "image/png"
+        try:
+            open("logo.png", "wb").write(data)
+        except Exception: pass
+    except Exception:
+        data, mime = raw, "image/jpeg"
+        try:
+            open("logo.jpg", "wb").write(data)
+        except Exception: pass
+    await save_asset(DB_PATH, "logo", data, mime)
+    if APP_REF is not None:
+        APP_REF.pop("logo_cache", None)
+    return len(data), mime
+@dp.message(Command("setlogo"))
+async def cmd_setlogo(m, state):
+    if m.from_user.id != ADMIN_ID: return
+    src = m if m.photo else (m.reply_to_message if m.reply_to_message and m.reply_to_message.photo else None)
+    if not src:
+        await state.set_state(LogoEdit.waiting_photo)
+        await m.answer("🖼 Пришлите логотип картинкой (лучше PNG с прозрачным фоном, квадрат).\nОн появится на сайте в шапке и как иконка.\n/cancel — отмена")
+        return
+    f = await bot.get_file(src.photo[-1].file_id)
+    buf = io.BytesIO(); await bot.download_file(f.file_path, destination=buf)
+    size, mime = await _save_logo_bytes(buf.getvalue())
+    await state.clear()
+    await m.answer(f"✅ Логотип сохранён ({size//1024} КБ, {mime}).\nОткройте сайт и обновите страницу — шапка, иконка и превью используют его.")
+@dp.message(LogoEdit.waiting_photo, F.photo, F.from_user.id == ADMIN_ID)
+async def setlogo_photo(m, state):
+    f = await bot.get_file(m.photo[-1].file_id)
+    buf = io.BytesIO(); await bot.download_file(f.file_path, destination=buf)
+    size, mime = await _save_logo_bytes(buf.getvalue())
+    await state.clear()
+    await m.answer(f"✅ Логотип сохранён ({size//1024} КБ, {mime}). Обновите страницу сайта.")
+@dp.message(Command("logo"))
+async def cmd_logo(m):
+    if m.from_user.id != ADMIN_ID: return
+    a = await get_asset(DB_PATH, "logo")
+    if a:
+        await m.answer(f"🖼 Логотип в базе: {len(a[0])//1024} КБ, {a[1]}, обновлён {a[2][:16]}.\nЗаменить: /setlogo")
+    else:
+        files = [p for p in ("logo.png", "logo.jpg", MAIN_MENU_PHOTO) if p and os.path.exists(p)]
+        await m.answer("🖼 В базе логотипа нет.\nФайлы на диске: " + (", ".join(files) or "нет") + "\nЗагрузить: /setlogo")
+@dp.message(Command("fix_flags"))
+async def cmd_fix_flags(m):
+    if not await require_sudo(m): return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM listings ORDER BY id") as c: ads = await c.fetchall()
+    st = await m.answer(f"🇷🇺 Обновляю подписи: 0/{len(ads)}")
+    ok = fail = 0
+    for i, ad in enumerate(ads, 1):
+        s = row_get(ad, "status")
+        stat = "ПРОДАНО" if s == "SOLD" else ("ЗАРЕЗЕРВИРОВАНО" if s == "RESERVED" else "АКТУАЛЬНО")
+        try:
+            cap = await rebuild_caption(ad, status=stat, promoted=bool(row_get(ad, "is_promoted", 0)))
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute("UPDATE listings SET full_caption=? WHERE id=?", (cap, ad["id"])); await db.commit()
+            ok += 1
+        except Exception as e:
+            fail += 1; log(f"fix_flags {ad['id']}:", e)
+        await asyncio.sleep(0.4)
+        if i % 10 == 0:
+            try: await st.edit_text(f"🇷🇺 Обновляю подписи: {i}/{len(ads)}")
+            except Exception: pass
+    await audit(f"🇷🇺 fix_flags {ok}/{fail}")
+    await m.answer(f"✅ Обновлено подписей: {ok}\nОшибок: {fail}\nФлаг 🇷🇺 теперь во всех постах, включая снятые.")
+@dp.message(Command("lotinfo"))
+async def cmd_lotinfo(m):
+    if m.from_user.id != ADMIN_ID: return
+    p = (m.text or "").split()
+    if len(p) < 2 or not p[1].isdigit(): await m.answer("/lotinfo ID"); return
+    lid = int(p[1])
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM listings WHERE id=?", (lid,)) as c: ad = await c.fetchone()
+    if not ad: await m.answer("Не найдено."); return
+    sp = await get_site_photos(DB_PATH, "listing", lid)
+    tg = [x for x in (row_get(ad, "photos", "") or "").split(",") if x]
+    now = utc_now().isoformat(); exp = row_get(ad, "expires_at", "") or ""
+    await m.answer(f"#{lid} {row_get(ad,'model','')}\nСтатус: {row_get(ad,'status')}\n"
+                   f"Срок до: {exp[:16] or '—'}{' (истёк)' if exp and exp < now else ''}\n"
+                   f"Фото: telegram {len(tg)}, сайт {len(sp)}\n"
+                   f"Канал: {row_get(ad,'channel','—')} / {row_get(ad,'message_id','—')}\n"
+                   f"Сайт: {_site_base()}/lot/{lid}\n\nВернуть в публикацию: /fixlot {lid}")
+@dp.message(Command("fixlot"))
+async def cmd_fixlot(m):
+    if not await require_sudo(m): return
+    p = (m.text or "").split()
+    if len(p) < 2 or not p[1].isdigit(): await m.answer("/fixlot ID"); return
+    lid = int(p[1])
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM listings WHERE id=?", (lid,)) as c: ad = await c.fetchone()
+    if not ad: await m.answer("Не найдено."); return
+    ne = (utc_now() + timedelta(days=7)).isoformat()
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE listings SET status='ACTIVE', is_trial=0, expires_at=?, reserved_until=NULL WHERE id=?", (ne, lid)); await db.commit()
+        async with db.execute("SELECT * FROM listings WHERE id=?", (lid,)) as c: ad = await c.fetchone()
+    cap = await rebuild_caption(ad, status="АКТУАЛЬНО", promoted=bool(row_get(ad, "is_promoted", 0)))
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE listings SET full_caption=? WHERE id=?", (cap, lid)); await db.commit()
+    await ensure_save_kb(ad)
+    try:
+        base = _site_base()
+        if base: await indexnow_ping([f"{base}/lot/{lid}", base + "/"])
+    except Exception: pass
+    await m.answer(f"✅ #{lid} снова активно на 7 дней, подпись с 🇷🇺 обновлена.\n{_site_base()}/lot/{lid}")
 @dp.message(Command("addcols"))
 async def cmd_addcols(m):
     if m.from_user.id != ADMIN_ID: return
@@ -3568,6 +3685,7 @@ async def handle_non_text(m, state):
     if cur == AdForm.uploading_photos.state: await m.answer("📸 Фото, не файл/видео.", reply_markup=photos_kb()); return
     if cur == AdForm.waiting_for_restore_db.state: await m.answer("📁 Файл базы — ДОКУМЕНТОМ.", reply_markup=restore_kb()); return
     if cur == NewsEdit.waiting_photo.state: await m.answer("🖼 Фото для резерва.", reply_markup=news_photo_kb()); return
+    if cur == LogoEdit.waiting_photo.state: await m.answer("🖼 Пришлите логотип картинкой. /cancel — отмена"); return
     await m.answer("📎 Только текст.\nМеню 👇", reply_markup=bottom_menu())
 @dp.message(F.text.startswith("/"), F.chat.type == ChatType.PRIVATE)
 async def unknown_command(m): await m.answer("🤷 Нет команды. /menu", reply_markup=bottom_menu())
@@ -3608,6 +3726,9 @@ async def setup_bot_commands():
         BotCommand(command="dup", description="🔎 Проверить дубль"), BotCommand(command="refill", description="👑 Staf баланс"),
         BotCommand(command="dbcheck", description="🗂 Таблицы"), BotCommand(command="fix_buttons", description="🔘 Кнопки"),
         BotCommand(command="addcols", description="🩹 Миграция БД"), BotCommand(command="addtables", description="🌐 Веб-таблицы"),
+        BotCommand(command="setlogo", description="🖼 Логотип сайта"), BotCommand(command="logo", description="🖼 Статус логотипа"),
+        BotCommand(command="fix_flags", description="🇷🇺 Флаг во всех постах"), BotCommand(command="lotinfo", description="🔎 Диагностика лота"),
+        BotCommand(command="fixlot", description="♻️ Вернуть лот в публикацию"),
         BotCommand(command="ban", description="⛔ Бан"), BotCommand(command="unban", description="✅ Разбан"),
         BotCommand(command="balance", description="📦 Баланс"), BotCommand(command="news", description="📰 Новости"),
         BotCommand(command="news_reset", description="♻️ Сброс новостей"), BotCommand(command="news_pending", description="🕓 Ожидающие новости"),
