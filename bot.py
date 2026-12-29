@@ -2828,8 +2828,7 @@ async def inspect_backup(path):
         if not await _has_table(db, "listings"): raise ValueError("нет listings")
         async with db.execute("SELECT COUNT(*) FROM listings") as c: return (await c.fetchone())[0]
 async def merge_backup(path):
-    added = {"listings": 0, "users": 0, "subscriptions": 0, "favorites": 0}
-    async with aiosqlite.connect(DB_PATH) as db:
+    added = {"listings": 0, "users": 0, "subscriptions": 0, "favorites": 0, "chats": 0, "chat_messages": 0}    async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("ATTACH DATABASE ? AS src", (path,))
         try:
             if await _has_table(db, "listings", "src"):
@@ -2856,6 +2855,20 @@ async def merge_backup(path):
                     async with db.execute("SELECT COUNT(*) FROM main.subscriptions") as c: b = (await c.fetchone())[0]
                     await db.execute(f"INSERT INTO main.subscriptions ({', '.join(sc)}) SELECT {', '.join('s.'+c for c in sc)} FROM src.subscriptions s WHERE NOT EXISTS (SELECT 1 FROM main.subscriptions m WHERE m.user_id=s.user_id AND LOWER(m.keyword)=LOWER(s.keyword))")
                     async with db.execute("SELECT COUNT(*) FROM main.subscriptions") as c: added["subscriptions"] = (await c.fetchone())[0]-b
+                        if await _has_table(db, "chats", "src"):
+                mc, scs = await _cols(db, "chats"), await _cols(db, "chats", "src")
+                sc = [c for c in ("listing_id","buyer_id","seller_id","created_at") if c in mc and c in scs]
+                if len(sc) >= 3:
+                    async with db.execute("SELECT COUNT(*) FROM main.chats") as c: b = (await c.fetchone())[0]
+                    await db.execute(f"INSERT OR IGNORE INTO main.chats ({', '.join(sc)}) SELECT {', '.join('s.'+c for c in sc)} FROM src.chats s")
+                    async with db.execute("SELECT COUNT(*) FROM main.chats") as c: added["chats"] = (await c.fetchone())[0]-b
+            if await _has_table(db, "chat_messages", "src"):
+                mc, scs = await _cols(db, "chat_messages"), await _cols(db, "chat_messages", "src")
+                sc = [c for c in ("chat_id","sender","text","created_at","tg_message_id") if c in mc and c in scs]
+                if len(sc) >= 4:
+                    async with db.execute("SELECT COUNT(*) FROM main.chat_messages") as c: b = (await c.fetchone())[0]
+                    await db.execute(f"INSERT INTO main.chat_messages ({', '.join(sc)}) SELECT {', '.join('s.'+c for c in sc)} FROM src.chat_messages s WHERE NOT EXISTS (SELECT 1 FROM main.chat_messages m WHERE m.chat_id=s.chat_id AND m.sender=s.sender AND IFNULL(m.text,'')=IFNULL(s.text,'') AND IFNULL(m.created_at,'')=IFNULL(s.created_at,''))")
+                    async with db.execute("SELECT COUNT(*) FROM main.chat_messages") as c: added["chat_messages"] = (await c.fetchone())[0]-b
             if await _has_table(db, "favorites", "src"):
                 mc, scs = await _cols(db, "favorites"), await _cols(db, "favorites", "src")
                 sc = [c for c in ("user_id","listing_id","created_at") if c in mc and c in scs]
@@ -3833,6 +3846,19 @@ async def cmd_dbclean(m):
         async with db.execute("PRAGMA page_size") as c: ps = (await c.fetchone())[0]
     lines = "\n".join(f"{k}: {v}" for k, v in removed.items())
     await st.edit_text(f"✅ Готово\n{lines}\n\nБаза теперь: {pc*ps/1048576:.2f} МБ")
+@dp.message(Command("chatdiag"))
+async def cmd_chatdiag(m):
+    if m.from_user.id != ADMIN_ID: return
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT COUNT(*) c FROM chats") as c: nc = (await c.fetchone())["c"]
+        async with db.execute("SELECT COUNT(*) c FROM chat_messages") as c: nm = (await c.fetchone())["c"]
+        async with db.execute("SELECT id, chat_id, sender, substr(text,1,30) t, created_at, tg_message_id FROM chat_messages ORDER BY id DESC LIMIT 10") as c: rows = await c.fetchall()
+        async with db.execute("SELECT id, listing_id, buyer_id, seller_id FROM chats ORDER BY id DESC LIMIT 10") as c: chs = await c.fetchall()
+    lines = [f"#{r['id']} chat{r['chat_id']} {r['sender']} tg={r['tg_message_id']} «{r['t']}» {(r['created_at'] or '')[:16]}" for r in rows]
+    cl = [f"chat#{r['id']} lot{r['listing_id']} buyer{r['buyer_id']} seller{r['seller_id']}" for r in chs]
+    await m.answer(f"💬 Чатов: {nc}\nСообщений: {nm}\n\nПоследние сообщения:\n" + ("\n".join(lines) or "нет") +
+                   "\n\nЧаты:\n" + ("\n".join(cl) or "нет"))
 @dp.message(Command("addcols"))
 async def cmd_addcols(m):
     if m.from_user.id != ADMIN_ID: return
@@ -3917,7 +3943,7 @@ async def setup_bot_commands():
         BotCommand(command="addcols", description="🩹 Миграция БД"), BotCommand(command="addtables", description="🌐 Веб-таблицы"),
         BotCommand(command="setlogo", description="🖼 Логотип сайта"), BotCommand(command="logo", description="🖼 Статус логотипа"),
         BotCommand(command="logosync", description="🖼 Логотип из MAIN_MENU_PHOTO"),
-        BotCommand(command="logosync", description="🖼 Логотип из MAIN_MENU_PHOTO"),
+        BotCommand(command="chatdiag", description="💬 Диагностика чатов"),
         BotCommand(command="diag", description="🩺 Диагностика"), BotCommand(command="lots_all", description="📋 Все статусы"),
         BotCommand(command="lastlot", description="🆕 Последние объявления"), BotCommand(command="lotinfo", description="🔎 Диагностика лота"),
         BotCommand(command="lotfix", description="♻️ Вернуть лот"), BotCommand(command="fix_flags", description="🇷🇺 Флаг во всех постах"),
