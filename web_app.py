@@ -1,5 +1,5 @@
-# ============ web_app.py v4 — кабинет JustTrade ============
-import os, json, time, hmac, hashlib, secrets, html
+# ============ web_app.py v5 — кабинет + шапка с авторизацией ============
+import os, re, json, time, hmac, hashlib, secrets, html
 from datetime import datetime, timedelta
 import aiosqlite
 from aiohttp import web
@@ -52,6 +52,38 @@ form.inline{display:inline}
 ::-webkit-scrollbar-thumb{background:linear-gradient(180deg,#1533c9,#5ab0ff,#7ee0ff);border-radius:99px;border:3px solid #0a1430}
 '''
 
+AUTH_CSS = '''
+.jt-auth{margin-left:auto;display:inline-flex;align-items:center;position:relative;z-index:60}
+.jt-auth-btn,.jt-user summary{display:inline-flex;align-items:center;gap:7px;padding:9px 16px;border-radius:99px;
+background:linear-gradient(92deg,#5ab0ff,#9fe8ff);color:#04122b !important;font-weight:800;font-size:14px;
+text-decoration:none;cursor:pointer;list-style:none;border:0;white-space:nowrap}
+.jt-user summary::-webkit-details-marker{display:none}
+.jt-user summary::after{content:"▾";font-size:12px}
+.jt-user[open] summary::after{content:"▴"}
+.jt-menu{position:absolute;right:0;top:calc(100% + 8px);min-width:236px;background:#0a1430;
+border:1px solid rgba(90,176,255,.4);border-radius:14px;padding:8px;z-index:999;box-shadow:0 12px 40px rgba(0,0,0,.55)}
+.jt-menu a{display:flex;gap:8px;align-items:center;padding:9px 12px;border-radius:10px;color:#eef4ff !important;
+text-decoration:none;font-weight:700;font-size:14px}
+.jt-menu a:hover{background:rgba(90,176,255,.16)}
+.jt-rating{padding:9px 12px;color:#ffd79a;font-weight:800;font-size:13px;border-bottom:1px solid rgba(255,255,255,.08);margin-bottom:6px}
+.btn:not(.ghost):not(.warn),a.btn:not(.ghost):not(.warn),button.btn:not(.ghost):not(.warn),
+.chip.on,.tabs a.on,.seg .on,.pill.top{color:#04122b !important;font-weight:800 !important}
+.btn.ghost,a.btn.ghost,button.ghost{color:#eef4ff !important;font-weight:700 !important}
+.btn.warn,a.btn.warn,button.warn{color:#ffffff !important;font-weight:800 !important}
+.btn .mut,a.btn .mut{color:inherit !important;opacity:.85}
+[class*="lightbox"],[id*="lightbox"],[class*="modal"],[id*="modal"],[class*="viewer"],[id*="viewer"]{background:rgba(3,6,16,.94)!important}
+[class*="lightbox"],[id*="lightbox"],[class*="modal"],[id*="modal"],[class*="viewer"],[id*="viewer"]{
+display:flex!important;align-items:center!important;justify-content:center!important;padding:16px!important}
+[class*="lightbox"] img,[id*="lightbox"] img,[class*="modal"] img,[id*="modal"] img,
+[class*="viewer"] img,[id*="viewer"] img,[class*="zoom"] img,[id*="zoom"] img{
+object-fit:contain!important;max-height:86vh!important;max-width:92vw!important;width:auto!important;height:auto!important;
+position:static!important;transform:none!important;margin:auto!important;border-radius:12px!important;top:auto!important;left:auto!important}
+@media(max-width:640px){.jt-auth{margin-left:0}.jt-menu{right:auto;left:0}}
+'''
+
+NO_DUP_HTML = ("<div class='err'>⚠️ Дублировать одно и то же объявление или пересоздавать его заново нельзя. "
+               "Можно только продлить, снять, поднять в топ (закреп) или отредактировать.</div>")
+
 
 def _e(s):
     return html.escape(str(s if s is not None else ""), quote=True)
@@ -72,12 +104,12 @@ def page(title, body, user=None, tab=""):
                  ("subs", "Подписки"), ("balance", "Баланс"), ("reviews", "Отзывы"), ("ref", "Друзья"), ("settings", "Настройки")]
         tabs = "<div class='tabs'>" + "".join(
             f"<a href='/me?tab={k}' class='{'on' if tab == k else ''}'>{n}</a>" for k, n in items) + \
-            "<a href='/new'>＋ Разместить</a><a href='/'>Витрина</a><a href='/logout'>Выйти</a></div>"
+            "<a href='/new'>＋ Опубликовать</a><a href='/'>Витрина</a><a href='/logout'>Выйти</a></div>"
     else:
         tabs = "<div class='tabs'><a href='/'>← Витрина</a><a href='/login'>Войти</a></div>"
     return ("<!doctype html><html lang='ru'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'><meta name='robots' content='noindex,nofollow'>"
-            f"<title>{_e(title)} — JustTrade</title><link rel='icon' href='/logo-mark'><style>{PAGE_CSS}</style>"
+            f"<title>{_e(title)} — JustTrade</title><link rel='icon' href='/logo-mark'><style>{PAGE_CSS}{AUTH_CSS}</style>"
             f"</head><body><div class='app'>{tabs}{body}</div></body></html>")
 
 
@@ -168,6 +200,84 @@ async def bot_link(app, param=""):
     return f"https://t.me/{me.username}" + (f"?start={param}" if param else "")
 
 
+async def _nick(app, uid):
+    cache = app.setdefault("web_nick_cache", {})
+    if uid in cache:
+        return cache[uid]
+    name = str(uid)
+    try:
+        ch = await app["web_bot"].get_chat(uid)
+        name = ("@" + ch.username) if ch.username else (ch.first_name or str(uid))
+    except Exception:
+        pass
+    cache[uid] = name
+    return name
+
+
+async def _rating(app, uid):
+    try:
+        async with aiosqlite.connect(app["web_db"]) as db:
+            async with db.execute("SELECT AVG(rating), COUNT(*) FROM reviews WHERE target_id=? AND status='APPROVED'", (uid,)) as c:
+                r = await c.fetchone()
+        return (round(r[0], 1) if r and r[0] else 0.0), (r[1] if r else 0)
+    except Exception:
+        return 0.0, 0
+
+
+async def _auth_snippet(app, uid):
+    if not uid:
+        return '<div class="jt-auth"><a class="jt-auth-btn" href="/login">🔐 Авторизация</a></div>'
+    nick = await _nick(app, uid)
+    avg, cnt = await _rating(app, uid)
+    rating = f"⭐ {avg} ({cnt} отзывов)" if cnt else "⭐ Пока нет отзывов"
+    return ('<div class="jt-auth"><details class="jt-user"><summary>👤 ' + _e(nick) + '</summary>'
+            '<div class="jt-menu">'
+            f'<div class="jt-rating">{rating}</div>'
+            '<a href="/me">🥷 Профиль</a>'
+            '<a href="/me?tab=fav">⭐️ Избранное</a>'
+            '<a href="/new">＋ Опубликовать объявление</a>'
+            '<a href="/me?tab=reviews">💬 Отзывы и рейтинг</a>'
+            '<a href="/me?tab=subs">🔔 Подписки</a>'
+            '<a href="/logout">🚪 Выйти</a>'
+            '</div></details></div>')
+
+
+def _logo_fallback(request, resp):
+    if request.path.startswith("/logo") or request.path == "/brand-og.png":
+        if resp.status >= 400:
+            for p, mime in ((os.getenv("MAIN_MENU_PHOTO", "logo.jpg"), "image/jpeg"),
+                            ("logo.png", "image/png"), ("logo.jpg", "image/jpeg")):
+                if p and os.path.exists(p):
+                    mt = "image/png" if p.lower().endswith(".png") else mime
+                    return web.Response(body=open(p, "rb").read(), content_type=mt,
+                                        headers={"Cache-Control": "public, max-age=3600"})
+    return resp
+
+
+@web.middleware
+async def auth_middleware(request, handler):
+    resp = await handler(request)
+    try:
+        resp = _logo_fallback(request, resp)
+        if not isinstance(resp, web.Response) or resp.content_type != "text/html":
+            return resp
+        body = resp.text
+        if not body or "jt-auth" in body:
+            return resp
+        uid = await current_user(request.app, request)
+        snippet = await _auth_snippet(request.app, uid)
+        if "</nav>" in body:
+            body = body.replace("</nav>", snippet + "</nav>", 1)
+        else:
+            body = re.sub(r"(<body[^>]*>)", lambda m: m.group(1) + snippet, body, count=1)
+        style = "<style>" + AUTH_CSS + "</style>"
+        body = body.replace("</head>", style + "</head>", 1) if "</head>" in body else style + body
+        resp.text = body
+    except Exception:
+        pass
+    return resp
+
+
 async def bal(app, uid):
     async with aiosqlite.connect(app["web_db"]) as db:
         async with db.execute("SELECT post_balance FROM users WHERE user_id=?", (uid,)) as c:
@@ -205,10 +315,10 @@ async def r_login(request):
     body = (notice + "<div class='card'><h2>Вход через Telegram</h2>"
             "<p class='mut'>Авторизация идёт через бота — без паролей и отдельных аккаунтов.</p>"
             "<ol style='color:#c6d6f5;padding-left:20px;margin:16px 0'>"
-            "<li>Нажмите «Открыть бота» — придёт сообщение с кнопкой входа.</li>"
-            "<li>Нажмите «✅ Войти на сайт» в сообщении бота.</li>"
-            "<li>Вы автоматически окажетесь в кабинете.</li></ol>"
-            f"<div class='row'><a class='btn' href='https://t.me/{_e(me.username)}?start=web_login'>✈️ Открыть бота</a>"
+            "<li>Нажмите «Продолжить в Telegram».</li>"
+            "<li>В боте нажмите «✅ Это я — войти на сайт» — это подтверждение.</li>"
+            "<li>Сайт запомнит вас на 30 дней, повторный вход не потребуется.</li></ol>"
+            f"<div class='row'><a class='btn' href='https://t.me/{_e(me.username)}?start=web_login'>✈️ Продолжить в Telegram</a>"
             "<a class='btn ghost' href='/'>На главную</a></div></div>")
     return web.Response(text=page("Вход", body), content_type="text/html", charset="utf-8")
 
@@ -258,6 +368,7 @@ async def r_webenter(request):
                                           "<div class='row'><a class='btn' href='/login'>Войти</a></div>"),
                                 status=403, content_type="text/html", charset="utf-8")
         await db.execute("UPDATE web_pending SET status='USED' WHERE token=?", (token,))
+        await db.execute("UPDATE users SET web_enabled=1 WHERE user_id=?", (row["user_id"],))
         st = secrets.token_urlsafe(32)
         await db.execute("INSERT INTO web_sessions (token, user_id, created_at, expires_at) VALUES (?,?,?,?)",
                          (st, row["user_id"], _now(), (datetime.utcnow() + timedelta(days=SESS_DAYS)).isoformat()))
@@ -314,7 +425,7 @@ def _lot_row(l):
     if st == "SOLD":
         a.append(f"<form class='inline' method='post' action='/act'><input type='hidden' name='action' value='relist'><input type='hidden' name='lid' value='{l['id']}'><button class='btn sm'>🔄 Перевыставить (1 пост)</button></form>")
     return (f"<div class='lot'><img src='{img}' alt='' onerror=\"this.style.display='none'\"><div class='t'><b>{_e(l['model'])}</b>"
-            f"<span class='mut'>{_e(l['price'])} ₽ · {_e(l['city'] or '—')} · #{l['id']}</span></div>"
+            f"<span class='mut'>{_e(l['price'])} ₽ · 🇷🇺 {_e(l['city'] or '—')} · #{l['id']}</span></div>"
             f"<div class='acts'>{''.join(a)}</div></div>")
 
 
@@ -333,17 +444,19 @@ async def r_me(request):
         async with aiosqlite.connect(app["web_db"]) as db:
             async with db.execute("SELECT COUNT(*) FROM favorites WHERE user_id=?", (uid,)) as c: fv = (await c.fetchone())[0]
             async with db.execute("SELECT COUNT(*) FROM chats WHERE seller_id=?", (uid,)) as c: ch = (await c.fetchone())[0]
+        avg, cnt = await _rating(app, uid)
         body = (f"<div class='card'><h2>Обзор</h2><div class='kv'>"
                 f"<div><span>Баланс постов</span><b class='big'>{b}</b></div>"
                 f"<div><span>Активных</span><b>{act}</b></div><div><span>Продано</span><b>{sold}</b></div>"
-                f"<div><span>В избранном</span><b>{fv}</b></div><div><span>Чатов покупателей</span><b>{ch}</b></div></div>"
-                f"<div class='row'><a class='btn' href='/new'>＋ Разместить</a>"
+                f"<div><span>В избранном</span><b>{fv}</b></div><div><span>Чатов</span><b>{ch}</b></div>"
+                f"<div><span>Рейтинг</span><b>⭐ {avg} ({cnt})</b></div></div>"
+                f"<div class='row'><a class='btn' href='/new'>＋ Опубликовать</a>"
                 f"<a class='btn ghost' href='/me?tab=balance'>Пополнить баланс</a>"
                 f"<a class='btn ghost' href='/me?tab=chats'>Открыть чаты</a></div></div>"
-                f"<div class='card'><h2>Последние объявления</h2>{''.join(_lot_row(l) for l in lots[:5]) or '<p class=mut>Пока пусто.</p>'}</div>")
+                f"<div class='card'><h2>Последние объявления</h2>{NO_DUP_HTML}{''.join(_lot_row(l) for l in lots[:5]) or '<p class=mut>Пока пусто.</p>'}</div>")
     elif tab == "lots":
         lots = await _my_lots(app, uid)
-        body = f"<div class='card'><h2>Мои объявления</h2>{''.join(_lot_row(l) for l in lots) or '<p class=mut>Пока пусто.</p>'}</div>"
+        body = (NO_DUP_HTML + f"<div class='card'><h2>Мои объявления</h2>{''.join(_lot_row(l) for l in lots) or '<p class=mut>Пока пусто.</p>'}</div>")
     elif tab == "chats":
         async with aiosqlite.connect(app["web_db"]) as db:
             db.row_factory = aiosqlite.Row
@@ -535,7 +648,9 @@ async def r_edit(request):
         async with db.execute("SELECT * FROM listings WHERE id=? AND user_id=? AND status IN ('ACTIVE','RESERVED')", (lid, uid)) as c:
             l = await c.fetchone()
     if not l: raise web.HTTPFound("/me?tab=lots")
-    body = (f"<div class='card'><h2>Редактирование #{lid}</h2><form method='post' action='/act'>"
+    body = (f"<div class='card'><h2>Редактирование #{lid}</h2>"
+            "<p class='mut'>Редактирование — правильный способ обновить объявление вместо создания дубля.</p>"
+            "<form method='post' action='/act'>"
             "<input type='hidden' name='action' value='edit_save'><input type='hidden' name='lid' value='" + str(lid) + "'>"
             f"<label>Название</label><input name='model' value='{_e(l['model'])}' maxlength='200'>"
             f"<label>Описание</label><textarea name='description' maxlength='700'>{_e(l['description'])}</textarea>"
@@ -604,6 +719,7 @@ FORM = """
 <label>Доставка</label><select name='delivery'><option>Отправлю</option><option>Не отправлю</option></select>
 <label>Фото (до 10)</label><input type='file' name='photos' accept='image/*' multiple>
 <label>Тариф</label><select name='tariff'><option value='free'>Бесплатно, 24 часа</option><option value='balance'>7 дней — списать 1 пост с баланса</option><option value='paid'>7 дней — оплата в Telegram</option></select>
+<div class='err'>⚠️ Дублировать одно и то же объявление или пересоздавать его заново нельзя. Можно только продлить, снять, поднять в топ (закреп) или отредактировать.</div>
 <div class='row'><button class='btn' type='submit'>Отправить на модерацию</button></div>
 </form></div>"""
 
@@ -614,13 +730,14 @@ async def send_moderation_card(app, listing_id, uid, note=""):
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM listings WHERE id=?", (listing_id,)) as c:
             l = await c.fetchone()
+    if not l: return
     ph = await get_site_photos(app["web_db"], "listing", listing_id)
     from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, BufferedInputFile, InputMediaPhoto
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="✅ Одобрено", callback_data=f"approve_{listing_id}")],
         [InlineKeyboardButton(text="❌ Не одобрено", callback_data=f"reject_{listing_id}")]])
     txt = (f"🔔 Объявление #{listing_id} (с сайта){note}\nID: {uid}\n{l['section']} → {l['category']}\n{l['model']}\n"
-           f"Цена: {l['price']} | Город: {l['city']}\nДоставка: {l['delivery']}\n{l['description']}")
+           f"Цена: {l['price']} | 🇷🇺 {l['city']}\nДоставка: {l['delivery']}\n{l['description']}")
     try:
         if ph:
             if len(ph) == 1:
@@ -793,3 +910,4 @@ def setup_web(app, db_path, bot, admin_id, rebuild_caption, pin_first_posts, unp
     app.router.add_get("/sitephoto/{owner}/{oid}/{idx}", r_sitephoto)
     app.router.add_get("/lot/{lid}/chat", r_chat); app.router.add_get("/api/chat/{cid}", r_chat_poll)
     app.router.add_post("/api/chat/{cid}", r_chat_send)
+    app.middlewares.append(auth_middleware)

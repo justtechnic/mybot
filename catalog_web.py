@@ -488,7 +488,7 @@ PAGE = """<!doctype html><html lang="ru"><head>
 <div><h5>JUSTTRADE</h5><p style="color:var(--muted);font-size:14px;margin:0">Барахолка в Telegram: техника, одежда, искусство. Модерация, антидубль, реальные отзывы продавцов.</p></div>
 <div><h5>Разделы</h5><a href="/c/electronics">📱 Электроника</a><a href="/c/clothes">👕 Одежда</a><a href="/c/art">🎨 Искусство</a><a href="/#how">Как разместить</a></div>
 <div><h5>Каналы</h5><a href="https://t.me/JustTechnic" target="_blank" rel="noopener">@JustTechnic</a><a href="https://t.me/JstBranded" target="_blank" rel="noopener">@JstBranded</a><a href="https://t.me/JustArtsell" target="_blank" rel="noopener">@JustArtsell</a><a href="https://t.me/JustNovelty" target="_blank" rel="noopener">@JustNovelty</a></div>
-<div><h5>Сервис</h5><a href="%%BOTURL%%" target="_blank" rel="noopener">Разместить объявление</a><a href="/sitemap.xml">Карта сайта</a><a href="/robots.txt">robots.txt</a><a href="/health">Статус</a></div>
+<div><h5>Сервис</h5><a href="%%BOTURL%%" target="_blank" rel="noopener">Опубликовать объявление</a><a href="/sitemap.xml">Карта сайта</a><a href="/robots.txt">robots.txt</a><a href="/health">Статус</a></div>
 </div><p class="fnote">© <span id="year">2026</span> JustTrade. Объявления размещают пользователи; сервис не участвует в сделках и оплате. Связь — через Telegram. Витрина обновляется автоматически при публикации в каналах.</p></div></footer>
 <div class="drawer" id="drawer"><div class="dback" id="dback"></div><aside class="dpanel" id="dpanel" role="dialog" aria-modal="true"></aside></div>
 <div class="toast" id="toast" role="status"></div><button class="totop" id="totop" aria-label="Наверх">↑</button>
@@ -687,7 +687,7 @@ def _catalog_body(lots, cities, sec_key, boturl):
 <div class="marq"><div>{marq}</div></div>
 <div class="searchbig">
 <div class="box"><span>🔍</span><input id="q" type="search" placeholder="Что ищете? iPhone, куртка, картина…  ( / )" aria-label="Поиск"></div>
-<a class="btn p" href="{_e(boturl)}" target="_blank" rel="noopener">＋ Разместить своё</a>
+<a class="btn p" href="{_e(boturl)}" target="_blank" rel="noopener">＋ Опубликовать</a>
 </div>
 </div></section>
 <section id="lots"><div class="wrap">
@@ -727,7 +727,7 @@ def _catalog_body(lots, cities, sec_key, boturl):
 <div class="step"><b>3</b><h4>Модерация</h4><p>Проверяем фото и текст, отсеиваем дубли. Обычно занимает несколько часов.</p></div>
 <div class="step"><b>4</b><h4>Публикация</h4><p>Лот выходит в канал и на витрину, покупатели пишут вам напрямую в Telegram.</p></div>
 </div>
-<a class="btn m" href="{_e(boturl)}" target="_blank" rel="noopener">✈️ Разместить бесплатно</a>
+<a class="btn m" href="{_e(boturl)}" target="_blank" rel="noopener">✈️ Опубликовать бесплатно</a>
 </div></section>"""
 
 
