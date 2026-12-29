@@ -3542,6 +3542,24 @@ async def chat_seller_reply(m):
                          (r["chat_id"], "seller", (m.text or "")[:500], utc_now().isoformat()))
         await db.commit()
     await m.answer("✅ Передано покупателю на сайте.")
+async def _brand_save_logo(data, mime):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("CREATE TABLE IF NOT EXISTS brand_assets(key TEXT PRIMARY KEY, data BLOB, mime TEXT, updated_at TEXT)")
+        async with db.execute("PRAGMA table_info(brand_assets)") as c:
+            cols = [r[1] for r in await c.fetchall()]
+        now = utc_now().isoformat()
+        vals = {"key": "logo", "data": data, "mime": mime, "updated_at": now,
+                "updated": now, "created_at": now, "ts": now}
+        use = [c for c in cols if c in vals]
+        await db.execute(
+            f"INSERT OR REPLACE INTO brand_assets ({','.join(use)}) VALUES ({','.join('?' for _ in use)})",
+            tuple(vals[c] for c in use))
+        await db.commit()
+    try:
+        from brand import reset_cache
+        reset_cache()
+    except Exception as e:
+        log("brand reset_cache:", e)
 async def _save_logo_bytes(raw):
     try:
         from PIL import Image
@@ -3551,11 +3569,16 @@ async def _save_logo_bytes(raw):
         data = buf.getvalue(); mime = "image/png"
         try: open("logo.png", "wb").write(data)
         except Exception: pass
+        try:
+            os.makedirs("assets", exist_ok=True)
+            open("assets/logo.png", "wb").write(data)
+        except Exception: pass
     except Exception:
         data, mime = raw, "image/jpeg"
         try: open("logo.jpg", "wb").write(data)
         except Exception: pass
     await save_asset(DB_PATH, "logo", data, mime)
+    await _brand_save_logo(data, mime)
     return len(data), mime
 async def _logo_from_menu():
     src = MAIN_MENU_PHOTO
@@ -3570,6 +3593,18 @@ async def _logo_from_menu():
     else:
         return None
     return await _save_logo_bytes(raw)
+@dp.message(Command("logosync"))
+async def cmd_logosync(m):
+    if m.from_user.id != ADMIN_ID: return
+    try:
+        r = await _logo_from_menu()
+    except Exception as e:
+        await m.answer(f"❌ Не удалось взять фото: {escape_html(scrub(e))}"); return
+    if not r:
+        await m.answer("❌ MAIN_MENU_PHOTO не задан или недоступен.\nЗагрузите вручную: /setlogo"); return
+    size, mime = r
+    await m.answer(f"✅ Логотип сайта обновлён из MAIN_MENU_PHOTO ({size//1024} КБ, {mime}).\n"
+                   f"Проверьте: {_site_base()}/logo-mark")
 @dp.message(Command("logosync"))
 async def cmd_logosync(m):
     if m.from_user.id != ADMIN_ID: return
@@ -3605,11 +3640,19 @@ async def setlogo_photo(m, state):
 async def cmd_logo(m):
     if m.from_user.id != ADMIN_ID: return
     a = await get_asset(DB_PATH, "logo")
-    if a:
-        await m.answer(f"🖼 Логотип в базе: {len(a[0])//1024} КБ, {a[1]}, обновлён {a[2][:16]}.\nЗаменить: /setlogo")
-    else:
-        files = [p for p in ("logo.png", "logo.jpg", MAIN_MENU_PHOTO) if p and os.path.exists(p)]
-        await m.answer("🖼 В базе логотипа нет.\nФайлы на диске: " + (", ".join(files) or "нет") + "\nЗагрузить: /setlogo")
+    b = None
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute("SELECT length(data), mime FROM brand_assets WHERE key='logo'") as c:
+                b = await c.fetchone()
+    except Exception:
+        pass
+    files = [p for p in ("assets/logo.png", "logo.png", "logo.jpg", MAIN_MENU_PHOTO) if p and os.path.exists(p)]
+    await m.answer(
+        f"🖼 site_assets: {str(len(a[0])//1024) + ' КБ, ' + a[1] if a else 'пусто'}\n"
+        f"🖼 brand_assets (его читает сайт): {str(b[0]//1024) + ' КБ, ' + b[1] if b else 'пусто'}\n"
+        f"📁 Файлы: {', '.join(files) or 'нет'}\n\n"
+        f"Взять из Render: /logosync\nЗагрузить своё: /setlogo\nПроверить: {_site_base()}/logo-mark")
 @dp.message(Command("diag"))
 async def cmd_diag(m):
     if m.from_user.id != ADMIN_ID: return
@@ -3807,6 +3850,16 @@ async def cmd_addcols(m):
 async def cmd_addtables(m):
     if m.from_user.id != ADMIN_ID: return
     await init_web_db(DB_PATH)
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("CREATE TABLE IF NOT EXISTS brand_assets(key TEXT PRIMARY KEY, data BLOB, mime TEXT, updated_at TEXT)")
+            async with db.execute("SELECT 1 FROM brand_assets WHERE key='logo'") as c:
+                has = await c.fetchone()
+        if not has:
+            await _logo_from_menu()
+            log("🖼 Логотип взят из MAIN_MENU_PHOTO")
+    except Exception as e:
+        log("logo autostart:", e)
     if not await get_asset(DB_PATH, "logo"):
         try:
             await _logo_from_menu()
@@ -3863,6 +3916,7 @@ async def setup_bot_commands():
         BotCommand(command="dbcheck", description="🗂 Таблицы"), BotCommand(command="fix_buttons", description="🔘 Кнопки"),
         BotCommand(command="addcols", description="🩹 Миграция БД"), BotCommand(command="addtables", description="🌐 Веб-таблицы"),
         BotCommand(command="setlogo", description="🖼 Логотип сайта"), BotCommand(command="logo", description="🖼 Статус логотипа"),
+        BotCommand(command="logosync", description="🖼 Логотип из MAIN_MENU_PHOTO"),
         BotCommand(command="logosync", description="🖼 Логотип из MAIN_MENU_PHOTO"),
         BotCommand(command="diag", description="🩺 Диагностика"), BotCommand(command="lots_all", description="📋 Все статусы"),
         BotCommand(command="lastlot", description="🆕 Последние объявления"), BotCommand(command="lotinfo", description="🔎 Диагностика лота"),
