@@ -494,8 +494,8 @@ def _auth_panel(avg, cnt):
             f'<div class="jt-rating">{rating}</div>'
             '<a href="/me">🥷 Профиль</a>'
             '<a href="/new">＋ Опубликовать объявление</a>'
-            '<a href="/me?tab=lots">📚 Мои объявления</a>
-            <a href="/me?tab=chats">💬 Чаты</a>'
+            '<a href="/me?tab=lots">📚 Мои объявления</a>'
+            '<a href="/me?tab=chats">💬 Чаты</a>'
             '<a href="/me?tab=fav">⭐️ Избранное</a>'
             '<a href="/me?tab=reviews">💬 Отзывы и рейтинг</a>'
             '<a href="/me?tab=subs">🔔 Подписки</a>'
@@ -851,7 +851,7 @@ async def r_me(request):
     elif tab == "lots":
         lots = await _my_lots(app, uid)
         body = NO_DUP_HTML + f"<div class='card'><h2>Мои объявления</h2>{''.join(_lot_row(l) for l in lots) or '<p class=mut>Пока пусто.</p>'}</div>"
-        elif tab == "chats":
+    elif tab == "chats":
         async with aiosqlite.connect(app["web_db"]) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute("SELECT c.*, l.model FROM chats c JOIN listings l ON l.id=c.listing_id WHERE c.seller_id=? ORDER BY c.id DESC", (uid,)) as c:
