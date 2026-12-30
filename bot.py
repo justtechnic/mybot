@@ -3855,6 +3855,15 @@ async def cmd_lotfix(m):
         if base: await indexnow_ping([f"{base}/lot/{lid}", base + "/"])
     except Exception: pass
     await m.answer(f"✅ #{lid} снова активно до {ne[:10]}, подпись с 🇷🇺 обновлена.\n{_site_base()}/lot/{lid}")
+@dp.message(Command("fix_ids"))
+async def cmd_fix_ids(m):
+    if not await require_sudo(m): return
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT MAX(id) FROM listings") as c: max_id = (await c.fetchone())[0] or 0
+        async with db.execute("SELECT COUNT(*) FROM listings") as c: cnt = (await c.fetchone())[0]
+        await db.execute("INSERT OR REPLACE INTO sqlite_sequence (name, seq) VALUES ('listings', ?)", (max_id,))
+        await db.commit()
+    await m.answer(f"✅ Счётчик AUTOINCREMENT установлен на {max_id}\nВсего объявлений: {cnt}\nСледующее получит ID {max_id + 1}")
 @dp.message(Command("fix_flags"))
 async def cmd_fix_flags(m):
     if not await require_sudo(m): return
@@ -4036,6 +4045,7 @@ async def setup_bot_commands():
         BotCommand(command="diag", description="🩺 Диагностика"), BotCommand(command="lots_all", description="📋 Все статусы"),
         BotCommand(command="lastlot", description="🆕 Последние объявления"), BotCommand(command="lotinfo", description="🔎 Диагностика лота"),
         BotCommand(command="lotfix", description="♻️ Вернуть лот"), BotCommand(command="fix_flags", description="🇷🇺 Флаг во всех постах"),
+        BotCommand(command="fix_ids", description="🔢 Починить нумерацию"),
         BotCommand(command="dbsize", description="💾 Размер базы"), BotCommand(command="dbclean", description="🧹 Чистка базы"),
         BotCommand(command="ban", description="⛔ Бан"), BotCommand(command="unban", description="✅ Разбан"),
         BotCommand(command="balance", description="📦 Баланс"), BotCommand(command="news", description="📰 Новости"),
