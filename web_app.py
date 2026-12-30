@@ -1,4 +1,4 @@
-# ============ web_app.py v6 — кабинет, меню профиля, логотип, страница лота ============
+# ============ web_app.py v7 — финал ============
 import os, re, io, json, time, hmac, hashlib, secrets, html
 from datetime import datetime, timedelta
 import aiosqlite
@@ -106,7 +106,7 @@ border:2px solid transparent;background:#0b1430}
 .meta span{padding:5px 11px;border-radius:99px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);font-size:12.5px;font-weight:700;color:#c6d6f5}
 .desc{white-space:pre-wrap;color:#dbe6ff;margin:12px 0}
 .seller{display:flex;align-items:center;gap:12px;padding:14px;border-radius:15px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.1);margin-top:12px}
-.seller .av{width:44px;height:44px;border-radius:50%;background:linear-gradient(140deg,#1533c9,#5ab0ff);display:flex;align-items:center;justify-content:center;font-weight:800;color:#fff}
+.seller .avt{width:44px;height:44px;border-radius:50%;background:linear-gradient(140deg,#1533c9,#5ab0ff);display:flex;align-items:center;justify-content:center;font-weight:800;color:#fff}
 .lb{position:fixed;inset:0;z-index:2147483200;background:rgba(3,6,16,.96);display:none;align-items:center;justify-content:center;padding:18px}
 .lb.open{display:flex}
 .lb img{max-width:94vw;max-height:86vh;width:auto;height:auto;object-fit:contain;border-radius:12px;box-shadow:0 24px 80px rgba(0,0,0,.7)}
@@ -196,6 +196,8 @@ LOGO_PATHS = ("/logo-mark", "/logo.png", "/logo.jpg", "/logo.svg", "/brand-og.pn
 PUB_WORDS = re.compile(r"размест|опублик|выстав|бесплатно", re.I)
 ANCHOR_RE = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.I | re.S)
 LOT_PATH_RE = re.compile(r"^/lot/(\d+)/?$")
+
+_AV_CACHE: dict = {}
 
 
 def _compress_photo(b):
@@ -389,71 +391,7 @@ async def _rating(app, uid):
         return (round(r[0], 1) if r and r[0] else 0.0), (r[1] if r else 0)
     except Exception:
         return 0.0, 0
-_AV_CACHE: dict = {}
 
-
-async def _user_meta(app, uid):
-    key = ("meta", uid)
-    if key in _AV_CACHE:
-        return _AV_CACHE[key]
-    meta = {"uid": uid, "username": "", "name": str(uid), "photo": False, "emoji": ""}
-    try:
-        ch = await app["web_bot"].get_chat(uid)
-        meta["username"] = ch.username or ""
-        meta["name"] = ch.first_name or ch.last_name or str(uid)
-        first = (ch.first_name or "").strip()
-        if first and not first[0].isalnum():
-            meta["emoji"] = first[0]
-        try:
-            ph = await app["web_bot"].get_user_profile_photos(uid, limit=1)
-            meta["photo"] = bool(ph.total_count)
-            if meta["photo"]:
-                _AV_CACHE[("fid", uid)] = ph.photos[0][0].file_id
-        except Exception:
-            meta["photo"] = False
-    except Exception:
-        pass
-    if len(_AV_CACHE) > 900:
-        _AV_CACHE.clear()
-    _AV_CACHE[key] = meta
-    return meta
-
-
-def _av_html(uid, meta, cls="avt"):
-    letter = meta.get("emoji") or (meta.get("name") or "?")[:1]
-    fb = f"<span class='{cls} avt-f'>{_e(letter.upper())}</span>"
-    return f"<img class='{cls}' src='/uavatar/{uid}' alt='' onerror=\"this.outerHTML='{fb.replace(chr(39), chr(92)+chr(39))}'\">"
-
-
-def _who_html(uid, meta, role):
-    tag = ("@" + meta["username"]) if meta["username"] else _e(meta["name"])
-    return f"<div class='who'>{_av_html(uid, meta)}<span>{role}: <b>{tag}</b></span></div>"
-
-
-@safe_handler
-async def r_uavatar(request):
-    app = request.app
-    try:
-        uid = int(request.match_info["uid"])
-    except ValueError:
-        raise web.HTTPNotFound()
-    fid = _AV_CACHE.get(("fid", uid))
-    if fid is None:
-        meta = await _user_meta(app, uid)
-        fid = _AV_CACHE.get(("fid", uid))
-        if not fid or not meta.get("photo"):
-            raise web.HTTPNotFound()
-    data = _AV_CACHE.get(("bytes", uid))
-    if data is None:
-        f = await app["web_bot"].get_file(fid)
-        buf = io.BytesIO()
-        await app["web_bot"].download_file(f.file_path, destination=buf)
-        data = buf.getvalue()
-        if len(_AV_CACHE) > 900:
-            _AV_CACHE.clear()
-        _AV_CACHE[("bytes", uid)] = data
-    mime = "image/png" if str(fid).lower().endswith(".png") else "image/jpeg"
-    return web.Response(body=data, content_type=mime, headers={"Cache-Control": "public, max-age=3600"})
 
 async def bal(app, uid):
     async with aiosqlite.connect(app["web_db"]) as db:
@@ -504,6 +442,44 @@ def _auth_panel(avg, cnt):
             '</div><script>' + MENU_JS + '</script>')
 
 
+async def _user_meta(app, uid):
+    key = ("meta", uid)
+    if key in _AV_CACHE:
+        return _AV_CACHE[key]
+    meta = {"uid": uid, "username": "", "name": str(uid), "photo": False, "emoji": ""}
+    try:
+        ch = await app["web_bot"].get_chat(uid)
+        meta["username"] = ch.username or ""
+        meta["name"] = ch.first_name or ch.last_name or str(uid)
+        first = (ch.first_name or "").strip()
+        if first and not first[0].isalnum():
+            meta["emoji"] = first[0]
+        try:
+            ph = await app["web_bot"].get_user_profile_photos(uid, limit=1)
+            meta["photo"] = bool(ph.total_count)
+            if meta["photo"]:
+                _AV_CACHE[("fid", uid)] = ph.photos[0][0].file_id
+        except Exception:
+            meta["photo"] = False
+    except Exception:
+        pass
+    if len(_AV_CACHE) > 900:
+        _AV_CACHE.clear()
+    _AV_CACHE[key] = meta
+    return meta
+
+
+def _av_html(uid, meta, cls="avt"):
+    letter = meta.get("emoji") or (meta.get("name") or "?")[:1]
+    fb = f"<span class='{cls} avt-f'>{_e(letter.upper())}</span>"
+    return f"<img class='{cls}' src='/uavatar/{uid}' alt='' onerror=\"this.outerHTML='{fb.replace(chr(39), chr(92)+chr(39))}'\">"
+
+
+def _who_html(uid, meta, role):
+    tag = ("@" + meta["username"]) if meta["username"] else _e(meta["name"])
+    return f"<div class='who'>{_av_html(uid, meta)}<span>{role}: <b>{tag}</b></span></div>"
+
+
 def _rewrite_publish(body, uname, authed):
     target = "/new" if authed else "/login?reason=required"
     if uname:
@@ -533,8 +509,6 @@ def _fix_logo_markup(body, ver):
     body = re.sub(r'(<a[^>]*class="[^"]*\bb\b[^"]*"[^>]*>)(?!\s*<img)',
                   lambda m: m.group(1) + '<img class="jt-logo" src="/logo-mark?v=' + ver + '" alt="JustTrade">', body, count=1)
     return body
-
-
 @web.middleware
 async def site_middleware(request, handler):
     app = request.app
@@ -697,6 +671,32 @@ async def r_tgphoto(request):
 
 
 @safe_handler
+async def r_uavatar(request):
+    app = request.app
+    try:
+        uid = int(request.match_info["uid"])
+    except ValueError:
+        raise web.HTTPNotFound()
+    fid = _AV_CACHE.get(("fid", uid))
+    if fid is None:
+        meta = await _user_meta(app, uid)
+        fid = _AV_CACHE.get(("fid", uid))
+        if not fid or not meta.get("photo"):
+            raise web.HTTPNotFound()
+    data = _AV_CACHE.get(("bytes", uid))
+    if data is None:
+        f = await app["web_bot"].get_file(fid)
+        buf = io.BytesIO()
+        await app["web_bot"].download_file(f.file_path, destination=buf)
+        data = buf.getvalue()
+        if len(_AV_CACHE) > 900:
+            _AV_CACHE.clear()
+        _AV_CACHE[("bytes", uid)] = data
+    mime = "image/png" if str(fid).lower().endswith(".png") else "image/jpeg"
+    return web.Response(body=data, content_type=mime, headers={"Cache-Control": "public, max-age=3600"})
+
+
+@safe_handler
 async def r_login(request):
     app = request.app
     if await current_user(app, request):
@@ -787,8 +787,6 @@ async def r_webrevoke(request):
         await db.execute("DELETE FROM web_sessions WHERE user_id=?", (uid,)); await db.commit()
     resp = web.Response(text=page("Готово", "<div class='okb'>Вход запрещён, сессии удалены.</div><div class='row'><a class='btn ghost' href='/'>На витрину</a></div>"), content_type="text/html", charset="utf-8")
     resp.del_cookie("jt_sid", path="/"); return resp
-
-
 async def _my_lots(app, uid):
     async with aiosqlite.connect(app["web_db"]) as db:
         db.row_factory = aiosqlite.Row
@@ -842,7 +840,7 @@ async def r_me(request):
         body = (f"<div class='card'><h2>Обзор</h2><div class='kv'>"
                 f"<div><span>Баланс постов</span><b class='big'>{b}</b></div>"
                 f"<div><span>Активных</span><b>{act}</b></div><div><span>Продано</span><b>{sold}</b></div>"
-                f"<div><span>В избранном</span><b>{fv}</b></div><div><span>Чатов</span><b>{ch}</b></div>"
+                f"<div><span>В избранном</span><b>{fv}</b></div><div><span>Чатов (обе роли)</span><b>{ch}</b></div>"
                 f"<div><span>Рейтинг</span><b>⭐ {avg} ({cnt})</b></div></div>"
                 f"<div class='row'><a class='btn' href='/new'>＋ Опубликовать</a>"
                 f"<a class='btn ghost' href='/me?tab=balance'>Пополнить баланс</a>"
@@ -1098,7 +1096,6 @@ async def r_stats(request):
 
 
 @safe_handler
-@safe_handler
 async def r_schats(request):
     app = request.app
     uid = await current_user(app, request)
@@ -1128,8 +1125,6 @@ async def r_schats(request):
             f"<input type='hidden' name='cid' value='{cid}'><input name='text' placeholder='Ваш ответ…' maxlength='500' autocomplete='off'>"
             "<button class='btn' type='submit'>➤</button></form></div>")
     return web.Response(text=page("Чат", body, user=uid), content_type="text/html", charset="utf-8")
-
-
 FORM = """
 <div class='card'><h2>Новое объявление</h2>
 <form method='post' action='/new' enctype='multipart/form-data'>
@@ -1267,7 +1262,6 @@ async def _chat_for(app, lid, buyer_id):
         return cid, l
 
 
-@safe_handler
 @safe_handler
 async def r_chat(request):
     app = request.app
