@@ -1,4 +1,4 @@
-# ============ web_app.py v7 — финал ============
+# ============ web_app.py v8 — финал ============
 import os, re, io, json, time, hmac, hashlib, secrets, html
 from datetime import datetime, timedelta
 import aiosqlite
@@ -48,6 +48,11 @@ form.inline{display:inline}
 .err{background:rgba(255,77,94,.15);border:1px solid rgba(255,77,94,.4);color:#ffc9ce;border-radius:12px;padding:10px 13px;margin-bottom:11px;font-size:14px}
 .okb{background:rgba(61,220,151,.15);border:1px solid rgba(61,220,151,.4);color:#b9f5da;border-radius:12px;padding:10px 13px;margin-bottom:11px;font-size:14px}
 .rev{border-left:3px solid #5ab0ff;padding:8px 12px;margin-bottom:9px;background:rgba(255,255,255,.04);border-radius:0 12px 12px 0}
+.review-form{background:rgba(90,176,255,.07);border:1px solid rgba(90,176,255,.22);border-radius:18px;padding:18px;margin-top:14px}
+.review-form h3{margin:0 0 12px;font-size:16px;color:#eef4ff}
+.stars{display:flex;gap:4px;margin:10px 0}
+.stars button{background:none;border:0;padding:2px 4px;font-size:28px;cursor:pointer;color:#93a6cf;transition:.15s}
+.stars button.on,.stars button:hover{color:#ffd79a;transform:scale(1.1)}
 *{scrollbar-width:thin;scrollbar-color:#5ab0ff #0a1430}
 ::-webkit-scrollbar{width:10px;height:10px}::-webkit-scrollbar-track{background:#0a1430}
 ::-webkit-scrollbar-thumb{background:linear-gradient(180deg,#1533c9,#5ab0ff,#7ee0ff);border-radius:99px;border:3px solid #0a1430}
@@ -236,11 +241,6 @@ def page(title, body, user=None, tab=""):
         tabs = "<div class='tabs'><a href='/'>← Витрина</a><a href='/login?reason=required'>Войти</a></div>"
     return ("<!doctype html><html lang='ru'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'><meta name='robots' content='noindex,nofollow'>"
-            .review-form{background:rgba(90,176,255,.07);border:1px solid rgba(90,176,255,.22);border-radius:18px;padding:18px;margin-top:14px}
-            .review-form h3{margin:0 0 12px;font-size:16px;color:#eef4ff}
-            .stars{display:flex;gap:4px;margin:10px 0}
-            .stars button{background:none;border:0;padding:2px 4px;font-size:28px;cursor:pointer;color:#93a6cf;transition:.15s}
-            .stars button.on,.stars button:hover{color:#ffd79a;transform:scale(1.1)}
             f"<title>{_e(title)} — JustTrade</title><link rel='icon' href='/logo-mark'><style>{PAGE_CSS}{AUTH_CSS}</style>"
             f"</head><body><div class='app'>{tabs}{body}</div></body></html>")
 
@@ -610,6 +610,7 @@ async def _lot_page(request, lid):
                  f"<button class='btn ghost'>★ В избранном</button></form>") if fav else \
                 (f"<form class='inline' method='post' action='/act'><input type='hidden' name='action' value='favadd'><input type='hidden' name='lid' value='{lid}'>"
                  f"<button class='btn ghost'>⭐️ В избранное</button></form>")
+        acts += f"<a class='btn ghost' href='/review/{l['user_id']}?lot={lid}'>⭐️ Оставить отзыв</a>"
     if own:
         acts += f"<a class='btn' href='/edit/{lid}'>✏️ Редактировать</a><a class='btn ghost' href='/me?tab=lots'>📚 Мои объявления</a>"
     if l["channel"] and l["message_id"]:
@@ -638,8 +639,7 @@ async def _lot_page(request, lid):
             f"<div class='seller'>{_av_html(l['user_id'], smeta)}<div><b>{_e(nick)}</b>"
             f"<div class='mut'>⭐ {avg} · {cnt} отзывов</div></div>"
             f"<a class='btn sm ghost' style='margin-left:auto' href='tg://user?id={l['user_id']}'>Telegram</a></div>"
-            + (f"<div class='row'><a class='btn' href='/review/{l['user_id']}?lot={lid}'>⭐️ Оставить отзыв</a></div>" if not own else "")
-            + f"<div class='row'>{acts}</div>"
+            f"<div class='row'>{acts}</div>"
             + (NO_DUP_HTML if own else "")
             + "</div></div>"
             "<div class='lb' id='lb'><button class='lb-x' id='lbX' type='button'>✕</button>"
@@ -793,6 +793,8 @@ async def r_webrevoke(request):
         await db.execute("DELETE FROM web_sessions WHERE user_id=?", (uid,)); await db.commit()
     resp = web.Response(text=page("Готово", "<div class='okb'>Вход запрещён, сессии удалены.</div><div class='row'><a class='btn ghost' href='/'>На витрину</a></div>"), content_type="text/html", charset="utf-8")
     resp.del_cookie("jt_sid", path="/"); return resp
+
+
 async def _my_lots(app, uid):
     async with aiosqlite.connect(app["web_db"]) as db:
         db.row_factory = aiosqlite.Row
@@ -825,8 +827,6 @@ def _lot_row(l):
     return (f"<div class='lot'><img src='{img}' alt='' onerror=\"this.style.display='none'\"><div class='t'><b>{_e(l['model'])}</b>"
             f"<span class='mut'>{_e(l['price'])} ₽ · 🇷🇺 {_e(l['city'] or '—')} · #{l['id']}</span></div>"
             f"<div class='acts'>{''.join(a)}</div></div>")
-
-
 @safe_handler
 async def r_me(request):
     app = request.app
@@ -1131,6 +1131,8 @@ async def r_schats(request):
             f"<input type='hidden' name='cid' value='{cid}'><input name='text' placeholder='Ваш ответ…' maxlength='500' autocomplete='off'>"
             "<button class='btn' type='submit'>➤</button></form></div>")
     return web.Response(text=page("Чат", body, user=uid), content_type="text/html", charset="utf-8")
+
+
 REVIEW_FORM = """
 <div class='review-form'>
 <h3>⭐️ Отзыв о {name}</h3>
@@ -1201,7 +1203,6 @@ async def r_review_post(request):
         return web.Response(text=page("Ошибка", "<div class='err'>Текст отзыва 20–500 символов.</div>"
                                       f"<div class='row'><a class='btn ghost' href='/review/{target}?lot={lot}'>Назад</a></div>", user=uid),
                             status=400, content_type="text/html", charset="utf-8")
-    # Защита от спама: один отзыв от пользователя в сутки на одного продавца
     since = (datetime.utcnow() - timedelta(days=1)).isoformat()
     async with aiosqlite.connect(app["web_db"]) as db:
         async with db.execute("SELECT 1 FROM reviews WHERE author_id=? AND target_id=? AND created_at>=?",
@@ -1216,7 +1217,6 @@ async def r_review_post(request):
             (uid, target, rating, text, "PENDING", _now()))
         rid = cur.lastrowid
         await db.commit()
-    # Уведомление админу — такое же, как от бота: кнопками rev_ok_/rev_no_
     meta = await _user_meta(app, target)
     ameta = await _user_meta(app, uid)
     atag = ("@" + ameta["username"]) if ameta["username"] else ameta["name"]
@@ -1239,6 +1239,8 @@ async def r_review_post(request):
             f"<a class='btn ghost' href='/me'>В кабинет</a></div>")
     return web.Response(text=page("Отзыв отправлен", body, user=uid),
                         content_type="text/html", charset="utf-8")
+
+
 FORM = """
 <div class='card'><h2>Новое объявление</h2>
 <form method='post' action='/new' enctype='multipart/form-data'>
@@ -1460,8 +1462,7 @@ def setup_web(app, db_path, bot, admin_id, rebuild_caption, pin_first_posts, unp
     app.router.add_get("/sitephoto/{owner}/{oid}/{idx}", r_sitephoto)
     app.router.add_get("/tgphoto/{fid}", r_tgphoto)
     app.router.add_get("/uavatar/{uid}", r_uavatar)
-    app.router.add_get("/review/{uid}", r_review_get)
-    app.router.add_post("/review/{uid}", r_review_post)
+    app.router.add_get("/review/{uid}", r_review_get); app.router.add_post("/review/{uid}", r_review_post)
     app.router.add_get("/lot/{lid}/chat", r_chat); app.router.add_get("/api/chat/{cid}", r_chat_poll)
     app.router.add_post("/api/chat/{cid}", r_chat_send)
     app.middlewares.append(site_middleware)
