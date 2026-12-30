@@ -398,6 +398,17 @@ async def _rating(app, uid):
         return 0.0, 0
 
 
+
+async def _rating_html(app, uid):
+    avg, cnt = await _rating(app, uid)
+    if cnt == 0:
+        return "<span class='mut' style='font-size:12.5px'>⭐ Пока нет отзывов</span>"
+    full = int(round(avg))
+    empty = 5 - full
+    stars = '<span style="color:#ffd79a;letter-spacing:-1px">' + '★' * full + '</span>'
+    if empty: stars += '<span style="color:#3a4668">' + '☆' * empty + '</span>'
+    return f"<span style='font-size:13px'>{stars} <b>{avg}</b> · {cnt} отз.</span>"
+
 async def bal(app, uid):
     async with aiosqlite.connect(app["web_db"]) as db:
         async with db.execute("SELECT post_balance FROM users WHERE user_id=?", (uid,)) as c:
@@ -1116,9 +1127,14 @@ async def r_schats(request):
             msgs = await c.fetchall()
     me = await _user_meta(app, uid)
     them = await _user_meta(app, ch["buyer_id"])
+    buyer_rating = await _rating_html(app, ch["buyer_id"])
+    seller_rating = await _rating_html(app, uid)
     head = ("<div class='card'><h2>Чат: " + _e(ch["model"]) + "</h2>"
             + _who_html(ch["buyer_id"], them, "Покупатель")
+            + "<div style='margin:-4px 0 10px 42px'>" + buyer_rating
+            + f" <a class='btn sm ghost' style='margin-left:8px' href='/review/{ch['buyer_id']}?lot={ch['listing_id']}'>⭐️ Отзыв</a></div>"
             + _who_html(uid, me, "Вы (продавец)")
+            + "<div style='margin:-4px 0 10px 42px'>" + seller_rating + "</div>"
             + "<p class='mut'>Покупатель видит ваши ответы на сайте.</p></div>")
     items = ""
     for mmsg in msgs:
@@ -1135,10 +1151,10 @@ async def r_schats(request):
 
 REVIEW_FORM = """
 <div class='review-form'>
-<h3>⭐️ Отзыв о {name}</h3>
+<h3>⭐️ Отзыв о __NAME__</h3>
 <p class='mut'>Поделитесь впечатлениями. Отзыв появится в профиле продавца после проверки модератором.</p>
-<form method='post' action='/review/{uid}'>
-<input type='hidden' name='lot' value='{lot}'>
+<form method='post' action='/review/__UID__'>
+<input type='hidden' name='lot' value='__LOT__'>
 <label>Оценка</label>
 <div class='stars' id='stars'>
 <button type='button' data-v='1'>★</button><button type='button' data-v='2'>★</button>
@@ -1148,12 +1164,19 @@ REVIEW_FORM = """
 <input type='hidden' name='rating' id='rating' value='0'>
 <label>Текст отзыва</label>
 <textarea name='text' maxlength='500' minlength='20' required placeholder='20–500 символов'></textarea>
-<div class='row'><button class='btn' type='submit'>Отправить</button><a class='btn ghost' href='/lot/{lot}'>Отмена</a></div>
+<div class='row'><button class='btn' type='submit'>Отправить</button><a class='btn ghost' href='/lot/__LOT__'>Отмена</a></div>
 </form>
 <script>
-var r=0;document.querySelectorAll('#stars button').forEach(function(b){
-b.addEventListener('click',function(){r=parseInt(b.dataset.v);document.getElementById('rating').value=r;
-document.querySelectorAll('#stars button').forEach(function(x){x.classList.toggle('on',parseInt(x.dataset.v)<=r)})});});
+(function(){
+  var r=0,btns=document.querySelectorAll('#stars button');
+  btns.forEach(function(b){
+    b.addEventListener('click',function(){
+      r=parseInt(b.dataset.v);
+      document.getElementById('rating').value=r;
+      btns.forEach(function(x){x.classList.toggle('on',parseInt(x.dataset.v)<=r)});
+    });
+  });
+})();
 </script>
 </div>
 """
@@ -1173,7 +1196,8 @@ async def r_review_get(request):
                             status=403, content_type="text/html", charset="utf-8")
     meta = await _user_meta(app, target)
     tag = ("@" + meta["username"]) if meta["username"] else _e(meta["name"])
-    body = REVIEW_FORM.format(name=tag, uid=target, lot=lot)
+    body = (REVIEW_FORM.replace("__NAME__", tag).replace("__UID__", str(target)).replace("__LOT__", str(lot))
+                       .replace("href='/lot/0'", "href='/me?tab=lots'"))
     return web.Response(text=page(f"Отзыв о {tag}", body, user=uid),
                         content_type="text/html", charset="utf-8")
 
@@ -1388,9 +1412,14 @@ async def r_chat(request):
     if not cid or l["user_id"] == uid: raise web.HTTPFound(f"/lot/{lid}")
     me = await _user_meta(app, uid)
     them = await _user_meta(app, l["user_id"])
+    buyer_rating = await _rating_html(app, uid)
+    seller_rating = await _rating_html(app, l["user_id"])
     head = ("<div class='card'><h2>Чат: " + _e(l["model"]) + "</h2>"
             + _who_html(uid, me, "Вы (покупатель)")
+            + "<div style='margin:-4px 0 10px 42px'>" + buyer_rating + "</div>"
             + _who_html(l["user_id"], them, "Продавец")
+            + "<div style='margin:-4px 0 10px 42px'>" + seller_rating
+            + f" <a class='btn sm ghost' style='margin-left:8px' href='/review/{l['user_id']}?lot={lid}'>⭐️ Оставить отзыв</a></div>"
             + "<p class='mut'>Продавец отвечает в Telegram или на сайте — ответы появляются здесь.</p></div>")
     body = (head + "<div class='chat'><div class='msgs' id='msgs'></div><form class='cin' id='cf'>"
             "<input id='ct' placeholder='Сообщение продавцу…' maxlength='500' autocomplete='off'><button class='btn' type='submit'>➤</button></form></div>"
