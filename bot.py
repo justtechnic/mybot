@@ -3502,7 +3502,13 @@ async def cb_rev_ok(cb):
                     await db.execute("UPDATE listings SET full_caption=? WHERE id=?", (cap, ad["id"])); await db.commit()
                 await asyncio.sleep(0.4)
             except Exception as e: log("rating refresh:", e)
+    try:
+        await cb.message.edit_text((cb.message.text or cb.message.caption or "") + "\n\n✅ Одобрен", reply_markup=None)
+    except Exception:
+        try: await cb.message.edit_reply_markup(reply_markup=None)
+        except Exception: pass
     await safe_answer(cb, "Одобрен.")
+
 @dp.callback_query(F.data.startswith("rev_no_"))
 async def cb_rev_no(cb):
     if cb.from_user.id != ADMIN_ID: await safe_answer(cb, "Нет доступа", show_alert=True); return
@@ -3510,6 +3516,11 @@ async def cb_rev_no(cb):
     except (IndexError, ValueError): await safe_answer(cb, "Некорректно.", show_alert=True); return
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE reviews SET status='REJECTED' WHERE id=?", (rid,)); await db.commit()
+    try:
+        await cb.message.edit_text((cb.message.text or cb.message.caption or "") + "\n\n❌ Отклонён", reply_markup=None)
+    except Exception:
+        try: await cb.message.edit_reply_markup(reply_markup=None)
+        except Exception: pass
     await safe_answer(cb, "Отклонён.")
 async def stats_range(start, end=None):
     s = start.isoformat(); e = (end or utc_now()).isoformat()
