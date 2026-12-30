@@ -236,6 +236,11 @@ def page(title, body, user=None, tab=""):
         tabs = "<div class='tabs'><a href='/'>← Витрина</a><a href='/login?reason=required'>Войти</a></div>"
     return ("<!doctype html><html lang='ru'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'><meta name='robots' content='noindex,nofollow'>"
+            .review-form{background:rgba(90,176,255,.07);border:1px solid rgba(90,176,255,.22);border-radius:18px;padding:18px;margin-top:14px}
+            .review-form h3{margin:0 0 12px;font-size:16px;color:#eef4ff}
+            .stars{display:flex;gap:4px;margin:10px 0}
+            .stars button{background:none;border:0;padding:2px 4px;font-size:28px;cursor:pointer;color:#93a6cf;transition:.15s}
+            .stars button.on,.stars button:hover{color:#ffd79a;transform:scale(1.1)}
             f"<title>{_e(title)} — JustTrade</title><link rel='icon' href='/logo-mark'><style>{PAGE_CSS}{AUTH_CSS}</style>"
             f"</head><body><div class='app'>{tabs}{body}</div></body></html>")
 
@@ -633,7 +638,8 @@ async def _lot_page(request, lid):
             f"<div class='seller'>{_av_html(l['user_id'], smeta)}<div><b>{_e(nick)}</b>"
             f"<div class='mut'>⭐ {avg} · {cnt} отзывов</div></div>"
             f"<a class='btn sm ghost' style='margin-left:auto' href='tg://user?id={l['user_id']}'>Telegram</a></div>"
-            f"<div class='row'>{acts}</div>"
+            + (f"<div class='row'><a class='btn' href='/review/{l['user_id']}?lot={lid}'>⭐️ Оставить отзыв</a></div>" if not own else "")
+            + f"<div class='row'>{acts}</div>"
             + (NO_DUP_HTML if own else "")
             + "</div></div>"
             "<div class='lb' id='lb'><button class='lb-x' id='lbX' type='button'>✕</button>"
@@ -1125,6 +1131,114 @@ async def r_schats(request):
             f"<input type='hidden' name='cid' value='{cid}'><input name='text' placeholder='Ваш ответ…' maxlength='500' autocomplete='off'>"
             "<button class='btn' type='submit'>➤</button></form></div>")
     return web.Response(text=page("Чат", body, user=uid), content_type="text/html", charset="utf-8")
+REVIEW_FORM = """
+<div class='review-form'>
+<h3>⭐️ Отзыв о {name}</h3>
+<p class='mut'>Поделитесь впечатлениями. Отзыв появится в профиле продавца после проверки модератором.</p>
+<form method='post' action='/review/{uid}'>
+<input type='hidden' name='lot' value='{lot}'>
+<label>Оценка</label>
+<div class='stars' id='stars'>
+<button type='button' data-v='1'>★</button><button type='button' data-v='2'>★</button>
+<button type='button' data-v='3'>★</button><button type='button' data-v='4'>★</button>
+<button type='button' data-v='5'>★</button>
+</div>
+<input type='hidden' name='rating' id='rating' value='0'>
+<label>Текст отзыва</label>
+<textarea name='text' maxlength='500' minlength='20' required placeholder='20–500 символов'></textarea>
+<div class='row'><button class='btn' type='submit'>Отправить</button><a class='btn ghost' href='/lot/{lot}'>Отмена</a></div>
+</form>
+<script>
+var r=0;document.querySelectorAll('#stars button').forEach(function(b){
+b.addEventListener('click',function(){r=parseInt(b.dataset.v);document.getElementById('rating').value=r;
+document.querySelectorAll('#stars button').forEach(function(x){x.classList.toggle('on',parseInt(x.dataset.v)<=r)})});});
+</script>
+</div>
+"""
+
+
+@safe_handler
+async def r_review_get(request):
+    app = request.app
+    uid = await current_user(app, request)
+    if not uid:
+        raise web.HTTPFound("/login?reason=required")
+    target = int(request.match_info["uid"])
+    lot = int(request.query.get("lot") or 0)
+    if target == uid:
+        return web.Response(text=page("Нельзя", "<div class='err'>Оставить отзыв самому себе нельзя.</div>"
+                                      "<div class='row'><a class='btn ghost' href='/'>На витрину</a></div>", user=uid),
+                            status=403, content_type="text/html", charset="utf-8")
+    meta = await _user_meta(app, target)
+    tag = ("@" + meta["username"]) if meta["username"] else _e(meta["name"])
+    body = REVIEW_FORM.format(name=tag, uid=target, lot=lot)
+    return web.Response(text=page(f"Отзыв о {tag}", body, user=uid),
+                        content_type="text/html", charset="utf-8")
+
+
+@safe_handler
+async def r_review_post(request):
+    app = request.app
+    uid = await current_user(app, request)
+    if not uid:
+        raise web.HTTPFound("/login?reason=required")
+    target = int(request.match_info["uid"])
+    form = await request.post()
+    lot = int(form.get("lot") or 0)
+    try:
+        rating = int(form.get("rating") or 0)
+    except ValueError:
+        rating = 0
+    text = (form.get("text") or "").strip()[:500]
+    if target == uid:
+        return web.Response(text=page("Нельзя", "<div class='err'>Отзыв самому себе невозможен.</div>", user=uid),
+                            status=403, content_type="text/html", charset="utf-8")
+    if not (1 <= rating <= 5):
+        return web.Response(text=page("Ошибка", "<div class='err'>Выберите оценку 1–5.</div>"
+                                      f"<div class='row'><a class='btn ghost' href='/review/{target}?lot={lot}'>Назад</a></div>", user=uid),
+                            status=400, content_type="text/html", charset="utf-8")
+    if not (20 <= len(text) <= 500):
+        return web.Response(text=page("Ошибка", "<div class='err'>Текст отзыва 20–500 символов.</div>"
+                                      f"<div class='row'><a class='btn ghost' href='/review/{target}?lot={lot}'>Назад</a></div>", user=uid),
+                            status=400, content_type="text/html", charset="utf-8")
+    # Защита от спама: один отзыв от пользователя в сутки на одного продавца
+    since = (datetime.utcnow() - timedelta(days=1)).isoformat()
+    async with aiosqlite.connect(app["web_db"]) as db:
+        async with db.execute("SELECT 1 FROM reviews WHERE author_id=? AND target_id=? AND created_at>=?",
+                              (uid, target, since)) as c:
+            if await c.fetchone():
+                return web.Response(text=page("Слишком часто",
+                                              "<div class='err'>Вы уже оставляли отзыв этому продавцу за последние 24 часа.</div>"
+                                              f"<div class='row'><a class='btn ghost' href='/lot/{lot}'>Назад</a></div>", user=uid),
+                                    status=429, content_type="text/html", charset="utf-8")
+        cur = await db.execute(
+            "INSERT INTO reviews (deal_id, author_id, target_id, rating, text, status, created_at) VALUES (NULL,?,?,?,?,?,?)",
+            (uid, target, rating, text, "PENDING", _now()))
+        rid = cur.lastrowid
+        await db.commit()
+    # Уведомление админу — такое же, как от бота: кнопками rev_ok_/rev_no_
+    meta = await _user_meta(app, target)
+    ameta = await _user_meta(app, uid)
+    atag = ("@" + ameta["username"]) if ameta["username"] else ameta["name"]
+    ttag = ("@" + meta["username"]) if meta["username"] else meta["name"]
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Одобрить", callback_data=f"rev_ok_{rid}"),
+        InlineKeyboardButton(text="❌ Отклонить", callback_data=f"rev_no_{rid}")]])
+    try:
+        await app["web_bot"].send_message(
+            app["web_admin"],
+            f"⭐️ Отзыв с сайта #{rid}\nОт: {atag} (id {uid})\nКому: {ttag} (id {target})\n"
+            f"Оценка: {'★'*rating}{'☆'*(5-rating)}\n{text}"
+            + (f"\nПо лоту: #{lot}" if lot else ""),
+            reply_markup=kb)
+    except Exception:
+        pass
+    body = (f"<div class='okb'>Отзыв отправлен на модерацию. Он появится в профиле продавца после одобрения.</div>"
+            f"<div class='row'><a class='btn' href='/lot/{lot}'>Вернуться к объявлению</a>"
+            f"<a class='btn ghost' href='/me'>В кабинет</a></div>")
+    return web.Response(text=page("Отзыв отправлен", body, user=uid),
+                        content_type="text/html", charset="utf-8")
 FORM = """
 <div class='card'><h2>Новое объявление</h2>
 <form method='post' action='/new' enctype='multipart/form-data'>
@@ -1346,6 +1460,8 @@ def setup_web(app, db_path, bot, admin_id, rebuild_caption, pin_first_posts, unp
     app.router.add_get("/sitephoto/{owner}/{oid}/{idx}", r_sitephoto)
     app.router.add_get("/tgphoto/{fid}", r_tgphoto)
     app.router.add_get("/uavatar/{uid}", r_uavatar)
+    app.router.add_get("/review/{uid}", r_review_get)
+    app.router.add_post("/review/{uid}", r_review_post)
     app.router.add_get("/lot/{lid}/chat", r_chat); app.router.add_get("/api/chat/{cid}", r_chat_poll)
     app.router.add_post("/api/chat/{cid}", r_chat_send)
     app.middlewares.append(site_middleware)
